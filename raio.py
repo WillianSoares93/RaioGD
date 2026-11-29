@@ -676,6 +676,29 @@ class FileChanged(Exception):
     """O arquivo no servidor mudou (data de modificação diferente) ao retomar um download."""
 
 
+def _set_sparse(f, on=True):
+    """No NTFS, esticar o arquivo (truncate) sem marcá-lo como "esparso" faz a PRIMEIRA gravação longe do início (as
+    conexões que começam no meio do arquivo) esperar o Windows preencher tudo com zeros antes. Em arquivos de vários GB
+    isso trava as conexões por muito tempo. Marcado como esparso, isso não acontece. Só no Windows; se não der (outro
+    sistema de arquivos), o download segue normalmente, sem isso."""
+    if not sys.platform.startswith("win"):
+        return False
+    try:
+        import ctypes, msvcrt
+        from ctypes import wintypes as wt
+        k32 = ctypes.windll.kernel32
+        k32.DeviceIoControl.argtypes = [wt.HANDLE, wt.DWORD, ctypes.c_void_p, wt.DWORD, ctypes.c_void_p, wt.DWORD,
+                                        ctypes.POINTER(wt.DWORD), ctypes.c_void_p]
+        k32.DeviceIoControl.restype = wt.BOOL
+        buf = ctypes.c_ubyte(1 if on else 0)                    # FILE_SET_SPARSE_BUFFER { BOOLEAN SetSparse }
+        got = wt.DWORD(0)
+        return bool(k32.DeviceIoControl(msvcrt.get_osfhandle(f.fileno()), 0x900C4, ctypes.byref(buf), 1, None, 0,
+                                        ctypes.byref(got), None))
+    except Exception as ex:
+        log(f"Arquivo esparso indisponível: {ex!r}")
+        return False
+
+
 class Download:
     def __init__(self, url, folder, conns=8, headers=None):
         self.url, self.folder, self.conns = url, folder, conns
@@ -706,6 +729,16 @@ class Download:
         self.on_done = {"modem": False, "quit": False, "shutdown": False, "mode": "Desligar", "force": False}
         self.speed, self._last = 0.0, (time.time(), 0)
         self.note = ""                  # texto extra do estado (ex.: "Convertendo o áudio...")
+        self.t_conn = 0.0              # quando as conexões começaram a ser abertas (monotonic); 0 = ainda não
+        self.seg_t0 = {}               # id(segmento) -> início da tentativa de conexão (para mostrar "Conectando... (N s)")
+        self.seg_err = {}              # id(segmento) -> último erro (para mostrar por que está reconectando)
+        self._logn = 0                 # linhas de diagnóstico já gravadas no log deste download (limitadas)
+
+    def dlog(self, msg):
+        """Diagnóstico do download no raio.log (limitado, para não encher o arquivo)."""
+        if self._logn < 60:
+            self._logn += 1
+            log(f"[{(self.name or guess_name(self.url))[:40]}] {msg}")
 
     # ---------- persistência ----------
     def to_dict(self):
@@ -767,6 +800,11 @@ class Download:
                 info = self.status
             else:
                 info = self.seg_state.get(id(seg), "Conectando...")
+                t0 = self.seg_t0.get(id(seg))
+                if info.startswith("Conectando") and t0 and time.monotonic() - t0 >= 3:
+                    info = f"Conectando... ({int(time.monotonic() - t0)} s)"
+                elif info.startswith("Reconectando") and self.seg_err.get(id(seg)):
+                    info = f"{info} {self.seg_err[id(seg)]}"
             rows.append((i, got, info))
         return rows
 
@@ -828,6 +866,12 @@ class Download:
 
     def _finalize(self):
         """Move o parcial para o destino (funciona entre discos) e aplica a data do servidor, se pedido."""
+        if sys.platform.startswith("win"):
+            try:
+                with open(self.part, "r+b") as f:
+                    _set_sparse(f, False)
+            except OSError:
+                pass
         try:
             os.replace(self.part, self.path)
         except OSError:
@@ -850,6 +894,8 @@ class Download:
                 self.size, self.resumable = size, resumable
                 self.name = self.name or name  # se o usuário já escolheu um nome, ele é mantido
                 self.probed = True
+                self.dlog(f"verificado: {fmt_size(size, 2) if size else 'tamanho desconhecido'}, "
+                          f"retomada={'sim' if resumable else 'não'}")
             if not self.path:
                 self.path = unique_path(self.folder, self.name)
             self._pick_part()
@@ -857,10 +903,20 @@ class Download:
             if fresh or not self.segs or not self.resumable:
                 self.last_modified = ""
                 self._build_segments()
-                with open(self.part, "wb") as f:
-                    if self.size:
-                        f.truncate(self.size)
-            self.seg_state = {}
+                t_pre, sparse = time.monotonic(), False
+                if self.size > 64 * 1024 * 1024:
+                    self.note = "Preparando o arquivo..."          # (esta é a fase mais lenta em arquivos grandes)
+                try:
+                    with open(self.part, "wb") as f:
+                        if self.size:
+                            sparse = _set_sparse(f) if self.size > 256 * 1024 * 1024 else False
+                            f.truncate(self.size)
+                finally:
+                    self.note = ""
+                self.dlog(f"arquivo preparado em {time.monotonic() - t_pre:.1f} s (esparso={'sim' if sparse else 'não'}); "
+                          f"{len(self.segs)} conexões")
+            self.seg_state, self.seg_t0, self.seg_err = {}, {}, {}
+            self.t_conn = time.monotonic()
             threads = []
             for seg in list(self.segs):
                 if seg[1] < 0 or seg[2] <= seg[1]:
@@ -951,6 +1007,7 @@ class Download:
                     return True
                 try:
                     st[id(seg)] = "Conectando..."
+                    self.seg_t0[id(seg)] = t_open = time.monotonic()
                     h = dict(self.headers)
                     if self.resumable:
                         h["Range"] = f"bytes={seg[2]}-{seg[1] if seg[1] >= 0 else ''}"
@@ -965,6 +1022,8 @@ class Download:
                         if self.resumable and r.status != 206:
                             raise IOError("Servidor ignorou o pedido de Range")
                         st[id(seg)] = "Recebendo..."
+                        self.dlog(f"conexão em {seg[0] / 1048576:.0f} MB: resposta HTTP {r.status} em "
+                                  f"{time.monotonic() - t_open:.1f} s")
                         f.seek(seg[2])
                         read = getattr(r, "read1", r.read)  # read1 não espera encher o buffer
                         while not self.stop.is_set():
@@ -999,6 +1058,9 @@ class Download:
                 except Exception as ex:
                     tries += 1
                     st[id(seg)] = f"Reconectando ({tries})..."
+                    self.seg_err[id(seg)] = f"\u2014 {type(ex).__name__}: {str(ex)[:60]}"
+                    self.dlog(f"conexão em {seg[0] / 1048576:.0f} MB falhou após {time.monotonic() - t_open:.1f} s "
+                              f"(tentativa {tries}): {type(ex).__name__}: {str(ex)[:120]}")
                     if tries > 6:
                         self.error, self.failed = str(ex), True
                         st[id(seg)] = "Erro"
@@ -2329,6 +2391,8 @@ class ProgressDialog:
         self.v["url"].set(d.url)
         if st == "Baixando":
             estado = d.note or ("Recebendo..." if dl > 0 else "Conectando...")
+            if not d.note and dl == 0 and d.t_conn and time.monotonic() - d.t_conn > 20:
+                estado = f"Aguardando o servidor ({int(time.monotonic() - d.t_conn)} s)..."
         elif st == "Na fila":
             estado = "Na fila..."
         elif st == "Erro":
