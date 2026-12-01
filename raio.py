@@ -676,6 +676,24 @@ class FileChanged(Exception):
     """O arquivo no servidor mudou (data de modificação diferente) ao retomar um download."""
 
 
+SPARSE_MIN = 256 * 1024 * 1024      # a partir daqui o arquivo parcial é marcado como esparso (Windows)
+SINGLE_CONN_MIN = 1 << 30           # sem arquivo esparso, acima disso o download usa 1 conexão (gravação em sequência)
+
+
+def volume_fs(path):
+    """Sistema de arquivos do disco onde está o caminho (NTFS, exFAT, FAT32...), só para o diagnóstico; "" se não souber."""
+    if not sys.platform.startswith("win"):
+        return ""
+    try:
+        import ctypes
+        root = os.path.splitdrive(os.path.abspath(path))[0] + "\\"
+        buf = ctypes.create_unicode_buffer(32)
+        ok = ctypes.windll.kernel32.GetVolumeInformationW(ctypes.c_wchar_p(root), None, 0, None, None, None, buf, 32)
+        return buf.value if ok else ""
+    except Exception:
+        return ""
+
+
 def _set_sparse(f, on=True):
     """No NTFS, esticar o arquivo (truncate) sem marcá-lo como "esparso" faz a PRIMEIRA gravação longe do início (as
     conexões que começam no meio do arquivo) esperar o Windows preencher tudo com zeros antes. Em arquivos de vários GB
@@ -844,9 +862,10 @@ class Download:
         self.probed, self.speed = False, 0.0   # consulta o servidor de novo (o arquivo pode ter mudado)
         self.status = "Na fila"
 
-    def _build_segments(self):
-        if self.resumable and self.size and self.size > 1_000_000 and self.conns > 1:
-            n, step = self.conns, self.size // self.conns
+    def _build_segments(self, conns=None):
+        conns = conns or self.conns
+        if self.resumable and self.size and self.size > 1_000_000 and conns > 1:
+            n, step = conns, self.size // conns
             self.segs = [[i * step, self.size - 1 if i == n - 1 else (i + 1) * step - 1, i * step]
                          for i in range(n)]
         else:
@@ -863,6 +882,20 @@ class Download:
             os.makedirs(tmp, exist_ok=True)
             tag = hashlib.sha1(self.path.encode("utf-8", "ignore")).hexdigest()[:10]
             self.part_path = os.path.join(tmp, f"{tag}_{os.path.basename(self.path)}.part")
+
+    def _check_space(self):
+        """Confere o espaço livre antes de começar (senão o disco só 'enche' no meio do download)."""
+        if not self.size:
+            return
+        need = self.size + 16 * 1024 * 1024
+        for pasta in {os.path.dirname(os.path.abspath(self.part)), os.path.abspath(self.folder)}:
+            try:
+                livre = shutil.disk_usage(pasta).free
+            except OSError:
+                continue
+            if livre < need:
+                raise OSError(f"Espaço livre insuficiente em {pasta}: precisa de {pt(fmt_size(self.size, 2))} "
+                              f"e há {pt(fmt_size(livre, 2))}.")
 
     def _finalize(self):
         """Move o parcial para o destino (funciona entre discos) e aplica a data do servidor, se pedido."""
@@ -902,19 +935,18 @@ class Download:
             fresh = not os.path.exists(self.part)
             if fresh or not self.segs or not self.resumable:
                 self.last_modified = ""
-                self._build_segments()
-                t_pre, sparse = time.monotonic(), False
-                if self.size > 64 * 1024 * 1024:
-                    self.note = "Preparando o arquivo..."          # (esta é a fase mais lenta em arquivos grandes)
-                try:
-                    with open(self.part, "wb") as f:
-                        if self.size:
-                            sparse = _set_sparse(f) if self.size > 256 * 1024 * 1024 else False
-                            f.truncate(self.size)
-                finally:
-                    self.note = ""
-                self.dlog(f"arquivo preparado em {time.monotonic() - t_pre:.1f} s (esparso={'sim' if sparse else 'não'}); "
-                          f"{len(self.segs)} conexões")
+                self._check_space()
+                # NÃO se pré-aloca o arquivo inteiro: em arquivos de dezenas de GB (ou em discos exFAT/FAT32) isso deixava
+                # o download parado em "Preparando o arquivo" por muitos minutos. O arquivo cresce conforme se grava.
+                with open(self.part, "wb") as f:
+                    sparse = _set_sparse(f) if (sys.platform.startswith("win") and self.size > SPARSE_MIN) else True
+                n = self.conns
+                if not sparse and self.size > SINGLE_CONN_MIN:
+                    n = 1       # sem arquivo esparso, gravar longe do início obriga o Windows a preencher tudo com zeros
+                self._build_segments(n)
+                self.dlog(f"disco {volume_fs(self.part) or '?'}; arquivo esparso={'sim' if sparse else 'não'}; "
+                          f"{len(self.segs)} conexão(ões)" + ("" if n == self.conns else " (reduzido: o disco não aceita gravar "
+                          "longe do início sem preencher tudo; ex.: exFAT/FAT32)"))
             self.seg_state, self.seg_t0, self.seg_err = {}, {}, {}
             self.t_conn = time.monotonic()
             threads = []
