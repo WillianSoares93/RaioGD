@@ -234,14 +234,16 @@ def req(url, headers=None):
 
 def http_error_info(ex):
     """Resumo de um erro HTTP para o raio.log: código, servidor/CDN e começo da resposta (mostra se é bloqueio de
-    firewall/CDN, link vencido ou preso a outro IP)."""
+    firewall/CDN, link vencido ou preso a outro IP). Curto e com o texto da página primeiro, para caber numa linha."""
     try:
         hd = ex.headers
-        keys = ("Server", "CF-Ray", "CF-Mitigated", "X-Cache", "Via", "Content-Type", "WWW-Authenticate")
-        info = ", ".join(f"{k}={hd.get(k)}" for k in keys if hd.get(k))
-        body = ex.read(300).decode("utf-8", "replace") if hasattr(ex, "read") else ""
-        body = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", body)).strip()[:160]
-        return f"HTTP {ex.code} {ex.reason}; {info}; corpo: {body}"
+        body = ex.read(4000).decode("utf-8", "replace") if hasattr(ex, "read") else ""
+        m = re.search(r"<title[^>]*>(.*?)</title>", body, re.I | re.S)
+        title = re.sub(r"\s+", " ", m.group(1)).strip()[:60] if m else ""
+        text = re.sub(r"\s+", " ", re.sub(r"<(script|style).*?</\1>|<[^>]+>", " ", body, flags=re.S | re.I)).strip()[:90]
+        flags = ", ".join(k for k in ("CF-Mitigated", "CF-Ray", "Server") if hd.get(k))
+        info = ", ".join(f"{k}={hd.get(k)}" for k in ("CF-Mitigated", "Server") if hd.get(k))
+        return f"HTTP {ex.code}; {info}; título: {title or '-'}; texto: {text or '-'}"
     except Exception:
         return str(ex)
 
