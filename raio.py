@@ -29,7 +29,7 @@ import base64, io
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-import urllib.request, urllib.parse
+import urllib.request, urllib.parse, urllib.error
 import ssl
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
@@ -226,14 +226,43 @@ def http_open(request, timeout=20):
 
 
 def req(url, headers=None):
-    h = {"User-Agent": GLOBAL.get("ua") or UA}
+    # Accept / Accept-Language: o navegador sempre manda; alguns servidores e firewalls recusam (403) quem não manda
+    h = {"User-Agent": GLOBAL.get("ua") or UA, "Accept": "*/*", "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8"}
     h.update(headers or {})
     return urllib.request.Request(url, headers=h)
 
 
+def http_error_info(ex):
+    """Resumo de um erro HTTP para o raio.log: código, servidor/CDN e começo da resposta (mostra se é bloqueio de
+    firewall/CDN, link vencido ou preso a outro IP)."""
+    try:
+        hd = ex.headers
+        keys = ("Server", "CF-Ray", "CF-Mitigated", "X-Cache", "Via", "Content-Type", "WWW-Authenticate")
+        info = ", ".join(f"{k}={hd.get(k)}" for k in keys if hd.get(k))
+        body = ex.read(300).decode("utf-8", "replace") if hasattr(ex, "read") else ""
+        body = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", body)).strip()[:160]
+        return f"HTTP {ex.code} {ex.reason}; {info}; corpo: {body}"
+    except Exception:
+        return str(ex)
+
+
 def probe(url, headers=None):
     """Descobre tamanho, suporte a Range e nome do arquivo."""
-    with http_open(req(url, {**(headers or {}), "Range": "bytes=0-0"}), 20) as r:
+    host = urllib.parse.urlparse(url).hostname or "?"
+    try:
+        r = http_open(req(url, {**(headers or {}), "Range": "bytes=0-0"}), 20)
+    except urllib.error.HTTPError as ex:
+        log(f"probe com Range falhou em {host}: {http_error_info(ex)}")
+        if ex.code not in (400, 403, 405, 416, 501):
+            raise
+        # alguns servidores recusam Range no primeiro pedido: tenta um GET simples (só lê os cabeçalhos e fecha)
+        try:
+            r = http_open(req(url, headers), 20)
+        except urllib.error.HTTPError as ex2:
+            log(f"probe sem Range falhou em {host}: {http_error_info(ex2)}")
+            raise
+        log(f"probe sem Range funcionou em {host}")
+    with r:
         cr, cl = r.headers.get("Content-Range"), r.headers.get("Content-Length")
         size, resumable = None, False
         if r.status == 206 and cr:
@@ -243,6 +272,7 @@ def probe(url, headers=None):
                 pass
         elif cl:
             size = int(cl)
+            resumable = "bytes" in (r.headers.get("Accept-Ranges") or "").lower() and r.status == 200 and not cr
         cd = r.headers.get("Content-Disposition", "")
         name = None
         m = re.search(r"filename\*=(?:UTF-8'')?([^;]+)", cd, re.I)
