@@ -1519,6 +1519,10 @@ def capture_decision(s, url, filename="", ua="", mods="", manual=False):
         return False, "endereço excluído"
     name = filename or urllib.parse.unquote(os.path.basename(p.path))
     ext = os.path.splitext(name)[1].lstrip(".").upper()
+    # links com token assinado (JWT etc.) terminam em "...abc.eyJ...assinatura": o pedaço depois do último ponto não é
+    # extensão. Se veio do endereço (sem nome real do navegador) e não parece extensão, trata como sem extensão.
+    if not filename and not re.fullmatch(r"[A-Z0-9]{1,6}", ext):
+        ext = ""
     # sem extensão, ou página dinâmica (download.php, get.aspx...): o nome real vem do servidor, então captura
     if ext and ext not in DYNAMIC_EXTS and not any(fnmatch.fnmatchcase(ext, pat.upper()) for pat in s["capture_exts"]):
         return False, "tipo de arquivo"
