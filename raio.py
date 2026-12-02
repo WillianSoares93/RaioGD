@@ -25,11 +25,15 @@ encerra o programa, como antes.
 """
 
 import os, re, json, time, threading, subprocess, sys, queue, copy, math, shutil, fnmatch, hashlib, glob, shlex, uuid
-import base64, io
+import base64, io, http
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import urllib.request, urllib.parse, urllib.error
+try:   # opcional: imita a conexão do Chrome (TLS/HTTP2) para sites que bloqueiam o Python (Cloudflare)
+    from curl_cffi import requests as cffi_requests
+except Exception:
+    cffi_requests = None
 import ssl
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
@@ -221,8 +225,109 @@ def _make_ssl_context():
 SSL_CTX = _make_ssl_context()
 
 
+# Sites que bloquearam o pedido normal do Python mas deixaram passar o "modo navegador": usam-no direto nos próximos pedidos.
+CFFI_HOSTS = set()
+_CFFI_DROP = {"user-agent", "accept", "accept-language", "accept-encoding", "connection", "host"}
+
+
+class CffiResponse:
+    """Resposta do curl_cffi com a interface mínima da urllib (status, headers, read1, read, geturl, close)."""
+
+    def __init__(self, resp):
+        self._r, self.status, self.headers = resp, resp.status_code, resp.headers
+        self._it, self._buf = None, b""
+
+    def geturl(self):
+        return str(self._r.url)
+
+    def read1(self, n=65536):
+        while not self._buf:
+            if self._it is None:
+                self._it = self._r.iter_content()
+            try:
+                self._buf = next(self._it)
+            except StopIteration:
+                return b""
+        out, self._buf = self._buf[:n], self._buf[n:]
+        return out
+
+    def read(self, n=-1):
+        if n is None or n < 0:
+            parts = []
+            while True:
+                b = self.read1(1 << 20)
+                if not b:
+                    return b"".join(parts)
+                parts.append(b)
+        return self.read1(n)
+
+    def close(self):
+        try:
+            self._r.close()
+        except Exception:
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.close()
+
+
+def cffi_open(request, timeout=20):
+    """Abre o pedido como o Chrome (impersonate): mesma assinatura TLS/HTTP2 e cabeçalhos de navegador. Mantém só os
+    cabeçalhos do pedido que importam (Referer, Cookie, Range, extras); User-Agent/Accept vêm do perfil do Chrome para
+    ficarem coerentes com a assinatura. Erros HTTP viram urllib.error.HTTPError, como no caminho normal."""
+    hdrs = {k: v for k, v in request.header_items() if k.lower() not in _CFFI_DROP}
+    hdrs["Accept-Encoding"] = "identity"        # sem compressão: Range e tamanho valem para os bytes do arquivo
+    ref = next((v for k, v in hdrs.items() if k.lower() == "referer"), "")
+    if ref:
+        a, b = urllib.parse.urlparse(ref).hostname or "", urllib.parse.urlparse(request.full_url).hostname or ""
+        same = a == b
+        site = a.split(".")[-2:] == b.split(".")[-2:]
+        hdrs["Sec-Fetch-Site"] = "same-origin" if same else ("same-site" if site else "cross-site")
+    try:
+        resp = cffi_requests.get(request.full_url, headers=hdrs, impersonate="chrome", stream=True,
+                                 timeout=timeout, allow_redirects=True)
+    except Exception as ex:
+        raise urllib.error.URLError(f"{type(ex).__name__}: {ex}") from ex
+    if resp.status_code >= 400:
+        body = b""
+        try:
+            for chunk in resp.iter_content():
+                body += chunk
+                if len(body) >= 4000:
+                    break
+        except Exception:
+            pass
+        finally:
+            resp.close()
+        try:
+            reason = http.HTTPStatus(resp.status_code).phrase
+        except ValueError:
+            reason = "Error"
+        raise urllib.error.HTTPError(request.full_url, resp.status_code, reason, resp.headers, io.BytesIO(body))
+    return CffiResponse(resp)
+
+
 def http_open(request, timeout=20):
-    return urllib.request.urlopen(request, timeout=timeout, context=SSL_CTX)
+    host = (urllib.parse.urlparse(request.full_url).hostname or "").lower()
+    if cffi_requests and host in CFFI_HOSTS:
+        return cffi_open(request, timeout)
+    try:
+        return urllib.request.urlopen(request, timeout=timeout, context=SSL_CTX)
+    except urllib.error.HTTPError as ex:
+        if not (cffi_requests and is_cloudflare_block(ex)):
+            raise
+        log(f"Cloudflare bloqueou o pedido normal em {host}; tentando como navegador (curl_cffi)")
+        try:
+            r = cffi_open(request, timeout)
+        except urllib.error.HTTPError as ex2:
+            log(f"curl_cffi também foi bloqueado em {host}: {http_error_info(ex2)}")
+            raise
+        CFFI_HOSTS.add(host)
+        log(f"curl_cffi funcionou em {host}: HTTP {r.status}")
+        return r
 
 
 def req(url, headers=None):
@@ -3704,7 +3809,7 @@ class AboutDialog:
 
         ttk.Label(f, justify="left", wraplength=470, foreground="#555555",
                   text="O Raio usa yt-dlp, FFmpeg e Deno (baixados para a pasta de dados do Raio), Pillow e pystray "
-                       "(ícone na bandeja) e truststore (certificados). Cada um deles segue a licença dos seus "
+                       "(ícone na bandeja), truststore (certificados) e curl_cffi (conexão compatível com sites protegidos). Cada um deles segue a licença dos seus "
                        "autores.").pack(anchor="w", pady=(12, 0))
 
         bf = ttk.Frame(f)
