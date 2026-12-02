@@ -232,34 +232,70 @@ def req(url, headers=None):
     return urllib.request.Request(url, headers=h)
 
 
+def _err_body(ex):
+    """Corpo (texto) da página de erro HTTP, lido uma vez e guardado no próprio erro."""
+    if not hasattr(ex, "_raio_body"):
+        try:
+            ex._raio_body = ex.read(4000).decode("utf-8", "replace")
+        except Exception:
+            ex._raio_body = ""
+    return ex._raio_body
+
+
 def http_error_info(ex):
     """Resumo de um erro HTTP para o raio.log: código, servidor/CDN e começo da resposta (mostra se é bloqueio de
     firewall/CDN, link vencido ou preso a outro IP). Curto e com o texto da página primeiro, para caber numa linha."""
     try:
         hd = ex.headers
-        body = ex.read(4000).decode("utf-8", "replace") if hasattr(ex, "read") else ""
+        body = _err_body(ex)
         m = re.search(r"<title[^>]*>(.*?)</title>", body, re.I | re.S)
         title = re.sub(r"\s+", " ", m.group(1)).strip()[:60] if m else ""
         text = re.sub(r"\s+", " ", re.sub(r"<(script|style).*?</\1>|<[^>]+>", " ", body, flags=re.S | re.I)).strip()[:90]
-        flags = ", ".join(k for k in ("CF-Mitigated", "CF-Ray", "Server") if hd.get(k))
         info = ", ".join(f"{k}={hd.get(k)}" for k in ("CF-Mitigated", "Server") if hd.get(k))
         return f"HTTP {ex.code}; {info}; título: {title or '-'}; texto: {text or '-'}"
     except Exception:
         return str(ex)
 
 
-def probe(url, headers=None):
+def is_cloudflare_block(ex):
+    """True se o erro é a página de bloqueio/desafio do Cloudflare ("Attention Required", "Just a moment...")."""
+    try:
+        if ex.code not in (403, 429, 503):
+            return False
+        if ex.headers.get("CF-Mitigated"):
+            return True
+        txt = _err_body(ex).lower()
+        return "cloudflare" in txt and any(k in txt for k in (
+            "attention required", "just a moment", "you have been blocked", "checking your browser", "access denied"))
+    except Exception:
+        return False
+
+
+# Resultado da verificação feita ao receber o link do navegador: a janela/o download aproveitam (vale por 2 min) em
+# vez de repetir o pedido (alguns links são de uso único ou limitados).
+PROBE_CACHE = {}
+PROBE_CACHE_TTL = 120
+# Sites que bloquearam o Raio (Cloudflare): por 10 min os links deles voltam direto para o navegador.
+BLOCKED_HOSTS = {}
+BLOCKED_TTL = 600
+
+
+def probe(url, headers=None, timeout=20, use_cache=True):
     """Descobre tamanho, suporte a Range e nome do arquivo."""
+    if use_cache:
+        hit = PROBE_CACHE.pop(url, None)
+        if hit and time.time() - hit[0] < PROBE_CACHE_TTL:
+            return hit[1]
     host = urllib.parse.urlparse(url).hostname or "?"
     try:
-        r = http_open(req(url, {**(headers or {}), "Range": "bytes=0-0"}), 20)
+        r = http_open(req(url, {**(headers or {}), "Range": "bytes=0-0"}), timeout)
     except urllib.error.HTTPError as ex:
         log(f"probe com Range falhou em {host}: {http_error_info(ex)}")
         if ex.code not in (400, 403, 405, 416, 501):
             raise
         # alguns servidores recusam Range no primeiro pedido: tenta um GET simples (só lê os cabeçalhos e fecha)
         try:
-            r = http_open(req(url, headers), 20)
+            r = http_open(req(url, headers), timeout)
         except urllib.error.HTTPError as ex2:
             log(f"probe sem Range falhou em {host}: {http_error_info(ex2)}")
             raise
@@ -1613,6 +1649,32 @@ class Bridge(BaseHTTPRequestHandler):
                                     "video": {"enabled": bool((s.get("video") or DEFAULT_VIDEO)["enabled"])}})
         self._send(200, {"app": "Raio", "version": 1})
 
+    @staticmethod
+    def _blocked_by_server(url, headers):
+        """Confere o link antes de o Raio assumir o download. Retorna o motivo se o servidor recusa o Raio (HTTP
+        401/403/429, como o bloqueio do Cloudflare que deixa passar só o navegador); senão "". Falhas de rede e
+        outros erros não contam: seguem o caminho normal (a janela do Raio mostra o erro)."""
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+        if BLOCKED_HOSTS.get(host, 0) > time.time():
+            log(f"Devolvido ao navegador (site bloqueou o Raio há pouco): {host}")
+            return "site bloqueia o Raio"
+        try:
+            res = probe(url, headers, timeout=8, use_cache=False)
+        except urllib.error.HTTPError as ex:
+            if ex.code not in (401, 403, 429):
+                return ""
+            if is_cloudflare_block(ex):
+                BLOCKED_HOSTS[host] = time.time() + BLOCKED_TTL
+                why = "bloqueado pelo Cloudflare"
+            else:
+                why = f"o servidor recusou o Raio (HTTP {ex.code})"
+            log(f"Devolvido ao navegador: {host}: {why}")
+            return why
+        except Exception:
+            return ""
+        PROBE_CACHE[url] = (time.time(), res)
+        return ""
+
     def _media(self):
         """/media/formats (lista as qualidades do vídeo da página) e /media/download (coloca na fila)."""
         s = SETTINGS_REF["s"]
@@ -1683,6 +1745,11 @@ class Bridge(BaseHTTPRequestHandler):
                                            clean(j.get("mods")), bool(j.get("manual")))
                 if not ok:
                     return self._send(409, {"ok": False, "ignored": why})
+                forced = bool(j.get("manual")) or (clean(j.get("mods")) and clean(j.get("mods")) == s["keys"]["force"])
+                if not forced:
+                    why = self._blocked_by_server(url, h)
+                    if why:      # o servidor bloqueia o Raio: 409 = a extensão não cancela e o navegador baixa normalmente
+                        return self._send(409, {"ok": False, "ignored": why})
             INBOX.put({"url": url, "headers": h})
             self._send(200, {"ok": True})
         except Exception:
