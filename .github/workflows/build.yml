@@ -10,8 +10,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: pip install pyinstaller pystray pillow truststore
-      - run: pyinstaller --noconsole --onefile --hidden-import pystray._win32 --hidden-import truststore --name Raio --icon raio.ico --version-file version_info.txt raio.py
+      - run: pip install pyinstaller pystray pillow truststore curl_cffi
+      - run: pyinstaller --noconsole --onefile --hidden-import pystray._win32 --hidden-import truststore --collect-all curl_cffi --hidden-import _cffi_backend --name Raio --icon raio.ico --version-file version_info.txt raio.py
       - run: python tools/empacotar_extensao.py
       - run: choco install innosetup -y
       - run: '& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss'
