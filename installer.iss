@@ -78,7 +78,8 @@ brazilianportuguese.FinishedLabelNoIcons=O [name] foi instalado.%n%nPara termina
 
 [Run]
 ; roda como o usuário que abriu o instalador (e não como o administrador): os componentes vão para a pasta .raio dele
-Filename: "{app}\Raio.exe"; Parameters: "--install-components"; StatusMsg: "Baixando os componentes de vídeo..."; Tasks: videocomponents; Flags: runasoriginaluser skipifsilent
+; O Raio baixa sem janela e grava o andamento num arquivo; o [Code] abaixo mostra na própria tela de instalação.
+Filename: "{app}\Raio.exe"; Parameters: "--install-components ""--progress-file={tmp}\raio-componentes.txt"""; StatusMsg: "Baixando os componentes de vídeo..."; Tasks: videocomponents; Flags: runasoriginaluser skipifsilent
 ; Chrome e Edge não deixam instaladores colocarem extensões sozinhos: este passo a passo leva o usuário até a pasta certa.
 ; Também como o usuário original (abrir o navegador como administrador não é desejável).
 #ifndef HasStore
@@ -90,6 +91,60 @@ Filename: "{app}\Raio.exe"; Parameters: "--install-extension"; Description: "Ver
 Filename: "{app}\Raio.exe"; Description: "Abrir o Raio"; Flags: nowait postinstall skipifsilent
 
 [Code]
+// ===== Componentes de vídeo: andamento mostrado na própria tela de instalação =====
+// O Raio.exe (--install-components --progress-file=...) baixa sem janela e grava "porcentagem|texto" no arquivo abaixo.
+// Este temporizador lê o arquivo e atualiza a barra e o texto do instalador. Ele também regrava "<arquivo>.alive":
+// se o instalador for cancelado/fechado, o sinal para e o Raio interrompe o download.
+var
+  CompTimer: TTimer;
+  CompFile: String;
+
+procedure CompTimerProc(Sender: TObject);
+var
+  Raw: AnsiString;
+  Txt: String;
+  P, Pct, Span: Integer;
+begin
+  SaveStringToFile(CompFile + '.alive', '1', False);
+  if FileExists(CompFile) and LoadStringFromFile(CompFile, Raw) then
+  begin
+    Txt := Trim(String(Raw));
+    P := Pos('|', Txt);
+    if P > 1 then
+    begin
+      Pct := StrToIntDef(Copy(Txt, 1, P - 1), -1);
+      WizardForm.StatusLabel.Caption := Copy(Txt, P + 1, Length(Txt));
+      if (Pct >= 0) and (Pct <= 100) then
+      begin
+        Span := WizardForm.ProgressGauge.Max - WizardForm.ProgressGauge.Min;
+        WizardForm.ProgressGauge.Position := WizardForm.ProgressGauge.Min + (Span div 100) * Pct;
+      end;
+    end;
+  end;
+end;
+
+procedure InitializeWizard;
+begin
+  CompFile := ExpandConstant('{tmp}\raio-componentes.txt');
+  CompTimer := TTimer.Create(WizardForm);
+  CompTimer.Enabled := False;
+  CompTimer.Interval := 400;
+  CompTimer.OnTimer := @CompTimerProc;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssInstall then
+  begin
+    DeleteFile(CompFile);
+    DeleteFile(CompFile + '.alive');
+    if WizardIsTaskSelected('videocomponents') then
+      CompTimer.Enabled := True;
+  end
+  else if CurStep = ssDone then
+    CompTimer.Enabled := False;
+end;
+
 // Ao desinstalar: fecha o Raio (senão o Raio.exe fica em uso), apaga os componentes de vídeo baixados
 // (yt-dlp, Deno, ffmpeg em %USERPROFILE%\.raio\bin) e remove o "iniciar com o Windows".
 // A lista de downloads e as configurações (%USERPROFILE%\.raio) são mantidas.
