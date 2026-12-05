@@ -3473,7 +3473,8 @@ class ComponentInstaller:
                 ev = self.q.get_nowait()
                 if ev[0] in ("prog", "work", "fin"):
                     self.agg.feed(ev)
-                    self.lbl.configure(text=self.agg.text())
+                    head, detail = self.agg.lines()
+                    self.lbl.configure(text=head + ("\n" + detail if detail else ""))
                     self.bar["value"] = self.agg.pct()
                 elif ev[0] == "done":
                     self.finished = True
@@ -6246,14 +6247,28 @@ class ComponentProgress:
         self.best = max(self.best, min(99.0, sum(self._got(n) for n in self.names) * 100 / tot))
         return self.best    # a barra nunca anda para trás
 
-    def text(self):
+    def _state(self, n):
+        """Andamento de um componente em poucas letras: 38%, instalando, ok."""
+        if self.phase[n] != "baixando":
+            return "instalando" if self.phase[n] == "instalando" else "ok"
+        t = self.total[n]
+        return f"{min(100, int(self.got[n] * 100 / t))}%" if t else "0%"
+
+    def lines(self):
+        """(título, detalhe): o título tem o total baixado; o detalhe, o andamento de cada componente."""
         if any(self.phase[n] == "baixando" for n in self.names):
             known = all(self.total[n] for n in self.names)
             tot = sum(self._est(n) for n in self.names)
-            return ("Baixando os componentes de vídeo: " + pt(fmt_size(sum(self._got(n) for n in self.names)))
-                    + (f" de {pt(fmt_size(tot))}" if known else ""))
+            head = ("Baixando componentes (" + pt(fmt_size(sum(self._got(n) for n in self.names)))
+                    + (f" de {pt(fmt_size(tot))}" if known else "") + ")")
+            return head, ", ".join(f"{COMPONENT_SHORT.get(n, n)} {self._state(n)}" for n in self.names)
         inst = [COMPONENT_SHORT.get(n, n) for n in self.names if self.phase[n] == "instalando"]
-        return ("Instalando " + ", ".join(inst) + "...") if inst else "Concluindo..."
+        return (("Instalando " + ", ".join(inst) + "...") if inst else "Concluindo..."), ""
+
+    def text(self):
+        """Uma linha só (a tela do instalador tem uma linha para isso)."""
+        head, detail = self.lines()
+        return head + (": " + detail if detail else "")
 
 
 def install_components_headless(names, progress_path, stale_after=15):
