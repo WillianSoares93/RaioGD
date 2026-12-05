@@ -6158,13 +6158,18 @@ def install_components_cli():
     pf = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--progress-file=")), "")
     try:
         _install_components_cli(pf)
+    except Exception:
+        import traceback
+        log("--install-components: erro inesperado:\n" + traceback.format_exc())
+        if pf:
+            _progress_write(pf, 0, "Componentes de vídeo não instalados (erro inesperado; veja o raio.log).")
     finally:
         if pf:
             try:
                 with open(pf + ".done", "w") as f:
                     f.write("1")
-            except OSError:
-                pass
+            except OSError as ex:
+                log(f"--install-components: não consegui gravar {pf}.done: {ex!r}")
 
 
 def _install_components_cli(pf=""):
@@ -6175,9 +6180,14 @@ def _install_components_cli(pf=""):
     if not sys.platform.startswith("win"):
         return
     from types import SimpleNamespace
+    if pf:      # primeiro sinal: o instalador vê que o Raio iniciou e que a pasta de troca funciona
+        log(f"--install-components: arquivo de progresso {pf} (sinal do instalador: {os.path.exists(pf + '.alive')})")
+        _progress_write(pf, 0, "Preparando o download dos componentes de vídeo...")
     missing = [n for n, p in media_tools_named(load_cfg()).items() if not p]
     if not missing:
         log("--install-components: todos os componentes já estavam instalados")
+        if pf:
+            _progress_write(pf, 100, "Componentes de vídeo já instalados.")
         return
     if pf:
         # o instalador começa a regravar "<arquivo>.alive" bem antes de chamar o Raio; se não houver sinal dele em
