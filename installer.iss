@@ -93,18 +93,24 @@ Filename: "{app}\Raio.exe"; Description: "Abrir o Raio"; Flags: nowait postinsta
 [Code]
 // ===== Componentes de vídeo: andamento mostrado na própria tela de instalação =====
 // O Raio.exe (--install-components --progress-file=...) baixa sem janela e grava "porcentagem|texto" no arquivo abaixo.
-// Este temporizador lê o arquivo e atualiza a barra e o texto do instalador. Ele também regrava "<arquivo>.alive":
-// se o instalador for cancelado/fechado, o sinal para e o Raio interrompe o download.
+// Um temporizador do Windows (SetTimer + CreateCallback, como no exemplo da documentação do Inno Setup) lê o arquivo
+// e atualiza a barra e o texto do instalador. Ele também regrava "<arquivo>.alive": se o instalador for
+// cancelado/fechado, o sinal para e o Raio interrompe o download.
 var
-  CompTimer: TTimer;
   CompFile: String;
+  CompActive: Boolean;
 
-procedure CompTimerProc(Sender: TObject);
+function SetTimer(hWnd: HWND; nIDEvent: UINT_PTR; uElapse: UINT; lpTimerFunc: NativeInt): UINT_PTR;
+external 'SetTimer@user32.dll stdcall';
+
+procedure CompTimerProc(Arg1: HWND; Arg2: UINT; Arg3: UINT_PTR; Arg4: DWORD);
 var
   Raw: AnsiString;
   Txt: String;
   P, Pct, Span: Integer;
 begin
+  if not CompActive then
+    Exit;
   SaveStringToFile(CompFile + '.alive', '1', False);
   if FileExists(CompFile) and LoadStringFromFile(CompFile, Raw) then
   begin
@@ -126,10 +132,8 @@ end;
 procedure InitializeWizard;
 begin
   CompFile := ExpandConstant('{tmp}\raio-componentes.txt');
-  CompTimer := TTimer.Create(WizardForm);
-  CompTimer.Enabled := False;
-  CompTimer.Interval := 400;
-  CompTimer.OnTimer := @CompTimerProc;
+  CompActive := False;
+  SetTimer(0, 0, 400, CreateCallback(@CompTimerProc));
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -138,11 +142,10 @@ begin
   begin
     DeleteFile(CompFile);
     DeleteFile(CompFile + '.alive');
-    if WizardIsTaskSelected('videocomponents') then
-      CompTimer.Enabled := True;
+    CompActive := WizardIsTaskSelected('videocomponents');
   end
   else if CurStep = ssDone then
-    CompTimer.Enabled := False;
+    CompActive := False;
 end;
 
 // Ao desinstalar: fecha o Raio (senão o Raio.exe fica em uso), apaga os componentes de vídeo baixados
