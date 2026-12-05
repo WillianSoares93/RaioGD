@@ -77,9 +77,7 @@ brazilianportuguese.FinishedLabelNoIcons=O [name] foi instalado.%n%nPara termina
 #endif
 
 [Run]
-; roda como o usuário que abriu o instalador (e não como o administrador): os componentes vão para a pasta .raio dele
-; O Raio baixa sem janela e grava o andamento num arquivo; o [Code] abaixo mostra na própria tela de instalação.
-Filename: "{app}\Raio.exe"; Parameters: "--install-components ""--progress-file={tmp}\raio-componentes.txt"""; StatusMsg: "Baixando os componentes de vídeo..."; Tasks: videocomponents; Flags: runasoriginaluser skipifsilent
+; (os componentes de vídeo são baixados pelo [Code] abaixo, em CurStepChanged(ssPostInstall), com o andamento na própria tela)
 ; Chrome e Edge não deixam instaladores colocarem extensões sozinhos: este passo a passo leva o usuário até a pasta certa.
 ; Também como o usuário original (abrir o navegador como administrador não é desejável).
 #ifndef HasStore
@@ -91,27 +89,49 @@ Filename: "{app}\Raio.exe"; Parameters: "--install-extension"; Description: "Ver
 Filename: "{app}\Raio.exe"; Description: "Abrir o Raio"; Flags: nowait postinstall skipifsilent
 
 [Code]
-// ===== Componentes de vídeo: andamento mostrado na própria tela de instalação =====
-// O Raio.exe (--install-components --progress-file=...) baixa sem janela e grava "porcentagem|texto" no arquivo abaixo.
-// Um temporizador do Windows (SetTimer + CreateCallback, como no exemplo da documentação do Inno Setup) lê o arquivo
-// e atualiza a barra e o texto do instalador. Ele também regrava "<arquivo>.alive": se o instalador for
-// cancelado/fechado, o sinal para e o Raio interrompe o download.
+// ===== Componentes de vídeo: baixados com o andamento na própria tela de instalação =====
+// O instalador inicia "Raio.exe --install-components" (como o usuário que abriu o instalador, sem janela) e fica num
+// laço que (1) processa as mensagens da janela, para ela continuar respondendo (arrastar, minimizar), (2) lê
+// "porcentagem|texto" do arquivo de progresso e atualiza a barra e o texto, e (3) regrava "<arquivo>.alive": se o
+// instalador for fechado, o sinal para e o Raio interrompe o download. Ao terminar, o Raio grava "<arquivo>.done".
+type
+  TMsgRec = record
+    hwnd: LongWord;
+    message: LongWord;
+    wParam: LongInt;
+    lParam: LongInt;
+    time: LongWord;
+    ptX: LongInt;
+    ptY: LongInt;
+  end;
+
 var
   CompFile: String;
-  CompActive: Boolean;
 
-function SetTimer(hWnd: LongWord; nIDEvent, uElapse: LongWord; lpTimerFunc: LongWord): LongWord;
-external 'SetTimer@user32.dll stdcall';
+function PeekMessage(var lpMsg: TMsgRec; hWnd: LongWord; wMsgFilterMin, wMsgFilterMax, wRemoveMsg: LongWord): LongInt;
+external 'PeekMessageW@user32.dll stdcall';
+function TranslateMessage(const lpMsg: TMsgRec): LongInt;
+external 'TranslateMessage@user32.dll stdcall';
+function DispatchMessage(const lpMsg: TMsgRec): LongInt;
+external 'DispatchMessageW@user32.dll stdcall';
 
-procedure CompTimerProc(Arg1, Arg2, Arg3, Arg4: LongWord);
+procedure PumpMessages;
+var
+  Msg: TMsgRec;
+begin
+  while PeekMessage(Msg, 0, 0, 0, 1) <> 0 do
+  begin
+    TranslateMessage(Msg);
+    DispatchMessage(Msg);
+  end;
+end;
+
+procedure ShowCompProgress;
 var
   Raw: AnsiString;
   Txt: String;
   P, Pct, Span: Integer;
 begin
-  if not CompActive then
-    Exit;
-  SaveStringToFile(CompFile + '.alive', '1', False);
   if FileExists(CompFile) and LoadStringFromFile(CompFile, Raw) then
   begin
     Txt := Trim(String(Raw));
@@ -129,23 +149,41 @@ begin
   end;
 end;
 
-procedure InitializeWizard;
+procedure InstallVideoComponents;
+var
+  ResultCode, Waited: Integer;
 begin
   CompFile := ExpandConstant('{tmp}\raio-componentes.txt');
-  CompActive := False;
-  SetTimer(0, 0, 400, CreateCallback(@CompTimerProc));
+  DeleteFile(CompFile);
+  DeleteFile(CompFile + '.done');
+  SaveStringToFile(CompFile + '.alive', '1', False);
+  WizardForm.StatusLabel.Caption := 'Baixando os componentes de vídeo...';
+  if not ExecAsOriginalUser(ExpandConstant('{app}\Raio.exe'),
+      '--install-components "--progress-file=' + CompFile + '"', '', SW_HIDE, ewNoWait, ResultCode) then
+    Exit;
+  Waited := 0;
+  while not FileExists(CompFile + '.done') do
+  begin
+    PumpMessages;
+    SaveStringToFile(CompFile + '.alive', '1', False);
+    ShowCompProgress;
+    Sleep(150);
+    Waited := Waited + 1;
+    if (Waited > 600) and (not FileExists(CompFile)) then
+      Break;      // 90 s sem nenhum sinal do Raio: segue a instalação
+    if Waited > 12000 then
+      Break;      // limite de 30 minutos
+  end;
+  ShowCompProgress;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if CurStep = ssInstall then
+  if CurStep = ssPostInstall then
   begin
-    DeleteFile(CompFile);
-    DeleteFile(CompFile + '.alive');
-    CompActive := WizardIsTaskSelected('videocomponents');
-  end
-  else if CurStep = ssDone then
-    CompActive := False;
+    if WizardIsTaskSelected('videocomponents') and (not WizardSilent) then
+      InstallVideoComponents;
+  end;
 end;
 
 // Ao desinstalar: fecha o Raio (senão o Raio.exe fica em uso), apaga os componentes de vídeo baixados
