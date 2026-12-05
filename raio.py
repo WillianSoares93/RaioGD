@@ -6086,6 +6086,10 @@ def _progress_write(path, pct, text):
     Texto na página de código do Windows (é assim que o Inno Setup lê arquivos de texto simples)."""
     try:
         enc = "mbcs" if sys.platform.startswith("win") else "utf-8"
+        try:
+            "".encode(enc)
+        except LookupError:
+            enc = "utf-8"
         tmp = path + ".tmp"
         with open(tmp, "w", encoding=enc, errors="replace") as f:
             f.write(f"{int(pct)}|{text}")
@@ -6150,6 +6154,21 @@ def install_components_headless(names, progress_path, stale_after=15):
 
 def install_components_cli():
     """Raio.exe --install-components: chamado pelo instalador (installer.iss) no fim da instalação.
+    Com --progress-file=CAMINHO, ao terminar (de qualquer jeito) grava "CAMINHO.done" para o instalador seguir."""
+    pf = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--progress-file=")), "")
+    try:
+        _install_components_cli(pf)
+    finally:
+        if pf:
+            try:
+                with open(pf + ".done", "w") as f:
+                    f.write("1")
+            except OSError:
+                pass
+
+
+def _install_components_cli(pf=""):
+    """Corpo de install_components_cli.
     Com --progress-file=CAMINHO baixa sem janela e o instalador mostra o andamento na própria tela; sem isso
     (ou se o instalador não responder), abre a janela de progresso do ComponentInstaller. Baixa o que faltar
     em ~/.raio/bin. Se já estiver tudo instalado, não faz nada."""
@@ -6160,7 +6179,6 @@ def install_components_cli():
     if not missing:
         log("--install-components: todos os componentes já estavam instalados")
         return
-    pf = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--progress-file=")), "")
     if pf:
         # o instalador começa a regravar "<arquivo>.alive" bem antes de chamar o Raio; se não houver sinal dele em
         # poucos segundos (instalador de outra versão), cai para a janela de progresso normal
