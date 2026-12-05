@@ -192,8 +192,8 @@ begin
   DelTree(CompDir, True, True, True);
   if CompLastPct <> 100 then
     MsgBox('Os componentes de vídeo não foram instalados agora.' + #13#10 + #13#10 +
-      'Você pode instalá-los depois: abra o Raio e use Opções > Instalar / completar componentes.' +
-      #13#10 + #13#10 + 'Detalhes no arquivo raio.log, na pasta .raio do seu usuário.', mbInformation, MB_OK);
+      'Você pode instalá-los depois: abra o Raio e use Opções > Instalar / completar componentes.' + #13#10 + #13#10 +
+      'Detalhes no arquivo raio.log, na pasta .raio do seu usuário.', mbInformation, MB_OK);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
