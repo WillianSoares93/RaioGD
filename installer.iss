@@ -106,7 +106,8 @@ type
   end;
 
 var
-  CompFile: String;
+  CompFile, CompDir, CompLastText: String;
+  CompLastPct: Integer;
 
 function PeekMessage(var lpMsg: TMsgRec; hWnd: LongWord; wMsgFilterMin, wMsgFilterMax, wRemoveMsg: LongWord): LongInt;
 external 'PeekMessageW@user32.dll stdcall';
@@ -139,9 +140,11 @@ begin
     if P > 1 then
     begin
       Pct := StrToIntDef(Copy(Txt, 1, P - 1), -1);
-      WizardForm.StatusLabel.Caption := Copy(Txt, P + 1, Length(Txt));
+      CompLastText := Copy(Txt, P + 1, Length(Txt));
+      WizardForm.StatusLabel.Caption := CompLastText;
       if (Pct >= 0) and (Pct <= 100) then
       begin
+        CompLastPct := Pct;
         Span := WizardForm.ProgressGauge.Max - WizardForm.ProgressGauge.Min;
         WizardForm.ProgressGauge.Position := WizardForm.ProgressGauge.Min + (Span div 100) * Pct;
       end;
@@ -153,14 +156,25 @@ procedure InstallVideoComponents;
 var
   ResultCode, Waited: Integer;
 begin
-  CompFile := ExpandConstant('{tmp}\raio-componentes.txt');
+  // Pasta de troca entre o instalador (administrador) e o Raio (usuário comum): liberada para os dois.
+  CompDir := ExpandConstant('{commonappdata}\Raio\setup');
+  CompFile := CompDir + '\componentes.txt';
+  CompLastPct := -1;
+  CompLastText := '';
+  ForceDirectories(CompDir);
+  Exec(ExpandConstant('{sys}\icacls.exe'), '"' + CompDir + '" /grant *S-1-5-32-545:(OI)(CI)M /Q', '',
+    SW_HIDE, ewWaitUntilTerminated, ResultCode);
   DeleteFile(CompFile);
   DeleteFile(CompFile + '.done');
   SaveStringToFile(CompFile + '.alive', '1', False);
   WizardForm.StatusLabel.Caption := 'Baixando os componentes de vídeo...';
   if not ExecAsOriginalUser(ExpandConstant('{app}\Raio.exe'),
-      '--install-components "--progress-file=' + CompFile + '"', '', SW_HIDE, ewNoWait, ResultCode) then
+      '--install-components "--progress-file=' + CompFile + '"', '', SW_SHOWNORMAL, ewNoWait, ResultCode) then
+  begin
+    MsgBox('Não foi possível iniciar o download dos componentes de vídeo.' + #13#10 + #13#10 +
+      'Depois da instalação, abra o Raio e use Opções > Instalar / completar componentes.', mbInformation, MB_OK);
     Exit;
+  end;
   Waited := 0;
   while not FileExists(CompFile + '.done') do
   begin
@@ -169,12 +183,17 @@ begin
     ShowCompProgress;
     Sleep(150);
     Waited := Waited + 1;
-    if (Waited > 600) and (not FileExists(CompFile)) then
-      Break;      // 90 s sem nenhum sinal do Raio: segue a instalação
+    if (Waited > 300) and (not FileExists(CompFile)) then
+      Break;      // cerca de 45 s sem nenhum sinal do Raio: segue a instalação
     if Waited > 12000 then
       Break;      // limite de 30 minutos
   end;
   ShowCompProgress;
+  DelTree(CompDir, True, True, True);
+  if CompLastPct <> 100 then
+    MsgBox('Os componentes de vídeo não foram instalados agora.' + #13#10 + #13#10 +
+      'Você pode instalá-los depois: abra o Raio e use Opções > Instalar / completar componentes.' +
+      #13#10 + #13#10 + 'Detalhes no arquivo raio.log, na pasta .raio do seu usuário.', mbInformation, MB_OK);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
