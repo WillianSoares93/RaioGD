@@ -3259,6 +3259,10 @@ class AntivirusDialog(SubDialog):
         self.win.destroy()
 
 
+class _RangeIgnored(Exception):
+    """O servidor respondeu a um pedido com Range sem usar Range (HTTP 200): não dá para baixar em partes."""
+
+
 class ComponentInstaller:
     """Baixa yt-dlp, Deno e ffmpeg para ~/.raio/bin (só Windows) mostrando o progresso."""
     LABEL = {"yt-dlp": "yt-dlp (extrai os vídeos dos sites)",
@@ -3284,15 +3288,45 @@ class ComponentInstaller:
         win.protocol("WM_DELETE_WINDOW", self.cancel)
         center_front(win)
         self.finished = False
+        self.agg = ComponentProgress(self.names)
         threading.Thread(target=self._worker, daemon=True).start()
         self.poll()
 
     def cancel(self):
         self.cancel_flag.set()
 
+    SEG_MIN = 16 << 20      # a partir deste tamanho o arquivo é baixado em várias conexões (Range)
+    SEG_BIG = 100 << 20     # a partir deste, 4 conexões (abaixo disso, 2)
+
     # ---------- thread de download ----------
     def _download(self, url, dest, label):
-        tmp = dest + ".part"
+        """Baixa url para dest + ".part". Arquivos grandes usam várias conexões; se o servidor não colaborar, volta
+        para uma só. Registra no raio.log o tamanho, o tempo e a velocidade média."""
+        tmp, t0, conns, ok = dest + ".part", time.time(), 1, False
+        size, resumable = 0, False
+        try:
+            size, resumable, _ = probe(url, None, timeout=20, use_cache=False)
+        except Exception as ex:
+            log(f"Componente {label.split()[0]}: verificação falhou ({ex!r}); usando uma conexão")
+        if size and resumable and size >= self.SEG_MIN:
+            conns = 4 if size >= self.SEG_BIG else 2
+            try:
+                self._download_segments(url, tmp, label, size, conns)
+                ok = True
+            except InterruptedError:
+                raise
+            except Exception as ex:
+                log(f"Componente {label.split()[0]}: {conns} conexões falharam ({ex!r}); usando uma conexão")
+                conns = 1
+        if not ok:
+            self._download_single(url, tmp, label)
+        secs = max(time.time() - t0, 0.001)
+        n = os.path.getsize(tmp)
+        log(f"Componente {label.split()[0]}: {fmt_size(n)} em {secs:.1f} s = {n / secs / 1048576:.1f} MB/s "
+            f"({conns} conexão(ões))")
+        return tmp
+
+    def _download_single(self, url, tmp, label):
         with http_open(req(url), 30) as r, open(tmp, "wb") as f:
             total, got = int(r.headers.get("Content-Length") or 0), 0
             while True:
@@ -3304,7 +3338,68 @@ class ComponentInstaller:
                 f.write(b)
                 got += len(b)
                 self.q.put(("prog", label, got, total))
-        return tmp
+
+    def _download_segments(self, url, tmp, label, size, conns):
+        """Divide o arquivo em `conns` partes e baixa cada uma numa conexão (cabeçalho Range). Cada parte tenta de
+        novo, retomando de onde parou, se a conexão cair. Qualquer falha definitiva levanta exceção (o chamador
+        volta para uma conexão só)."""
+        with open(tmp, "wb") as f:
+            f.truncate(size)
+        lock, stop, errs, got = threading.Lock(), threading.Event(), [], [0]
+
+        def seg(a, b):
+            pos, tries = a, 0
+            while pos <= b:
+                if self.cancel_flag.is_set() or stop.is_set():
+                    raise InterruptedError
+                try:
+                    with http_open(req(url, {"Range": f"bytes={pos}-{b}"}), 30) as r:
+                        if r.status != 206:         # o servidor ignorou o Range: não adianta tentar de novo
+                            raise _RangeIgnored(f"HTTP {r.status} em vez de 206")
+                        with open(tmp, "r+b") as f:
+                            f.seek(pos)
+                            while pos <= b:
+                                if self.cancel_flag.is_set() or stop.is_set():
+                                    raise InterruptedError
+                                chunk = r.read(min(256 * 1024, b - pos + 1))
+                                if not chunk:
+                                    break
+                                f.write(chunk)
+                                pos += len(chunk)
+                                with lock:
+                                    got[0] += len(chunk)
+                                    g = got[0]
+                                self.q.put(("prog", label, g, size))
+                    if pos <= b:
+                        raise IOError("conexão encerrada antes do fim")
+                except (InterruptedError, _RangeIgnored):
+                    raise
+                except Exception:
+                    tries += 1
+                    if tries > 3:
+                        raise
+                    time.sleep(1.5 * tries)
+
+        def run(a, b):
+            try:
+                seg(a, b)
+            except BaseException as ex:
+                errs.append(ex)
+                stop.set()
+        step = -(-size // conns)
+        threads = [threading.Thread(target=run, args=(i * step, min(size, (i + 1) * step) - 1), daemon=True)
+                   for i in range(conns) if i * step < size]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        real = next((e for e in errs if not isinstance(e, InterruptedError)), None)
+        if real:
+            raise real
+        if errs or self.cancel_flag.is_set():
+            raise InterruptedError
+        if got[0] != size:
+            raise IOError(f"baixou {got[0]} de {size} bytes")
 
     def _extract(self, zpath, wanted):
         """Tira do zip só os arquivos pedidos (nome final -> sufixo do caminho dentro do zip)."""
@@ -3319,22 +3414,44 @@ class ComponentInstaller:
                     shutil.copyfileobj(src, dst)
                 os.replace(dest + ".tmp", dest)
 
+    def _install_one(self, name):
+        label = self.LABEL[name]
+        tmp = self._download(COMPONENT_URLS[name], os.path.join(BIN_DIR, name + ".download"), label)
+        self.q.put(("work", label))
+        if name == "yt-dlp":
+            os.replace(tmp, os.path.join(BIN_DIR, "yt-dlp.exe"))
+        elif name == "deno":
+            self._extract(tmp, {"deno.exe": "deno.exe"})
+            os.remove(tmp)
+        else:
+            self._extract(tmp, {"ffmpeg.exe": "/bin/ffmpeg.exe", "ffprobe.exe": "/bin/ffprobe.exe"})
+            os.remove(tmp)
+        self.q.put(("fin", label))
+
     def _worker(self):
+        t0, errs = time.time(), []
         try:
             os.makedirs(BIN_DIR, exist_ok=True)
-            for name in self.names:
-                label = self.LABEL[name]
-                url = COMPONENT_URLS[name]
-                tmp = self._download(url, os.path.join(BIN_DIR, name + ".download"), label)
-                self.q.put(("work", label))
-                if name == "yt-dlp":
-                    os.replace(tmp, os.path.join(BIN_DIR, "yt-dlp.exe"))
-                elif name == "deno":
-                    self._extract(tmp, {"deno.exe": "deno.exe"})
-                    os.remove(tmp)
-                else:
-                    self._extract(tmp, {"ffmpeg.exe": "/bin/ffmpeg.exe", "ffprobe.exe": "/bin/ffprobe.exe"})
-                    os.remove(tmp)
+
+            def run(n):
+                try:
+                    self._install_one(n)
+                except BaseException as ex:     # cancelado, ou erro de rede/disco
+                    errs.append(ex)
+                    self.cancel_flag.set()       # um falhou: os outros param
+
+            # os componentes baixam ao mesmo tempo (o tempo total passa a ser o do maior, o ffmpeg)
+            threads = [threading.Thread(target=run, args=(n,), daemon=True) for n in self.names]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            real = next((e for e in errs if not isinstance(e, InterruptedError)), None)
+            if real:
+                raise real
+            if errs:
+                raise InterruptedError
+            log(f"Componentes instalados em {time.time() - t0:.1f} s")
             self.q.put(("done", True, ""))
         except InterruptedError:
             self.q.put(("done", False, "cancelado"))
@@ -3354,13 +3471,10 @@ class ComponentInstaller:
         try:
             while True:
                 ev = self.q.get_nowait()
-                if ev[0] == "prog":
-                    _, label, got, total = ev
-                    self.lbl.configure(text=f"Baixando {label}\n{fmt_size(got)}" + (f" de {fmt_size(total)}" if total else ""))
-                    self.bar["value"] = got * 100 / total if total else 0
-                elif ev[0] == "work":
-                    self.lbl.configure(text=f"Instalando {ev[1]}...")
-                    self.bar["value"] = 100
+                if ev[0] in ("prog", "work", "fin"):
+                    self.agg.feed(ev)
+                    self.lbl.configure(text=self.agg.text())
+                    self.bar["value"] = self.agg.pct()
                 elif ev[0] == "done":
                     self.finished = True
                     self.win.destroy()
@@ -6098,6 +6212,50 @@ def _progress_write(path, pct, text):
         pass
 
 
+class ComponentProgress:
+    """Junta os eventos do ComponentInstaller (os componentes baixam ao mesmo tempo) numa só porcentagem e num só
+    texto, para a janela do Raio e para a tela do instalador."""
+
+    def __init__(self, names):
+        self.names = list(names)
+        self.by_label = {v: k for k, v in ComponentInstaller.LABEL.items()}
+        self.got = dict.fromkeys(self.names, 0)
+        self.total = dict.fromkeys(self.names, 0)
+        self.phase = dict.fromkeys(self.names, "baixando")
+        self.best = 0.0
+
+    def feed(self, ev):
+        name = self.by_label.get(ev[1])
+        if name not in self.got:
+            return
+        if ev[0] == "prog":
+            self.got[name], self.total[name] = ev[2], ev[3]
+        elif ev[0] == "work":
+            self.phase[name] = "instalando"
+        elif ev[0] == "fin":
+            self.phase[name] = "pronto"
+
+    def _est(self, n):      # tamanho conhecido, ou uma estimativa até a conexão informar
+        return self.total[n] or COMPONENT_WEIGHT.get(n, 30) * (1 << 20)
+
+    def _got(self, n):
+        return self._est(n) if self.phase[n] != "baixando" else min(self.got[n], self._est(n))
+
+    def pct(self):
+        tot = sum(self._est(n) for n in self.names) or 1
+        self.best = max(self.best, min(99.0, sum(self._got(n) for n in self.names) * 100 / tot))
+        return self.best    # a barra nunca anda para trás
+
+    def text(self):
+        if any(self.phase[n] == "baixando" for n in self.names):
+            known = all(self.total[n] for n in self.names)
+            tot = sum(self._est(n) for n in self.names)
+            return ("Baixando os componentes de vídeo: " + pt(fmt_size(sum(self._got(n) for n in self.names)))
+                    + (f" de {pt(fmt_size(tot))}" if known else ""))
+        inst = [COMPONENT_SHORT.get(n, n) for n in self.names if self.phase[n] == "instalando"]
+        return ("Instalando " + ", ".join(inst) + "...") if inst else "Concluindo..."
+
+
 def install_components_headless(names, progress_path, stale_after=15):
     """Baixa os componentes SEM janela, informando o andamento no arquivo `progress_path` (o instalador mostra na
     própria tela de instalação). O instalador regrava `progress_path + ".alive"` várias vezes por segundo; se ele
@@ -6106,8 +6264,7 @@ def install_components_headless(names, progress_path, stale_after=15):
     inst = ComponentInstaller.__new__(ComponentInstaller)
     inst.app, inst.on_done, inst.names = SimpleNamespace(root=None), None, list(names)
     inst.q, inst.cancel_flag = queue.Queue(), threading.Event()
-    by_label = {v: k for k, v in ComponentInstaller.LABEL.items()}
-    total_w = sum(COMPONENT_WEIGHT.get(n, 30) for n in inst.names) or 1
+    agg = ComponentProgress(inst.names)
     alive = progress_path + ".alive"
     seen_alive, last_write, result = False, 0.0, (False, "")
     threading.Thread(target=inst._worker, daemon=True).start()
@@ -6124,23 +6281,11 @@ def install_components_headless(names, progress_path, stale_after=15):
             inst.cancel_flag.set()
         if ev is None:
             continue
-        if ev[0] == "prog":
-            _, label, got, total = ev
-            name = by_label.get(label, "")
-            idx = inst.names.index(name) if name in inst.names else 0
-            done_w = sum(COMPONENT_WEIGHT.get(n, 30) for n in inst.names[:idx])
-            frac = got / total if total else 0.0
-            pct = min(99, (done_w + frac * COMPONENT_WEIGHT.get(name, 30)) * 100 / total_w)
-            if time.time() - last_write >= 0.2:
+        if ev[0] in ("prog", "work", "fin"):
+            agg.feed(ev)
+            if ev[0] != "prog" or time.time() - last_write >= 0.2:
                 last_write = time.time()
-                txt = (f"Baixando os componentes de vídeo: {COMPONENT_SHORT.get(name, name)} ({idx + 1} de {len(inst.names)})"
-                       f" - {pt(fmt_size(got))}" + (f" de {pt(fmt_size(total))}" if total else ""))
-                _progress_write(progress_path, pct, txt)
-        elif ev[0] == "work":
-            name = by_label.get(ev[1], "")
-            upto = inst.names.index(name) + 1 if name in inst.names else len(inst.names)
-            pct = min(99, sum(COMPONENT_WEIGHT.get(n, 30) for n in inst.names[:upto]) * 100 / total_w)
-            _progress_write(progress_path, pct, f"Instalando {COMPONENT_SHORT.get(name, name or 'componente')}...")
+                _progress_write(progress_path, agg.pct(), agg.text())
         elif ev[0] == "done":
             result = (ev[1], ev[2])
             break
