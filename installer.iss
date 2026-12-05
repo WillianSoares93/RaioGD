@@ -100,10 +100,10 @@ var
   CompFile: String;
   CompActive: Boolean;
 
-function SetTimer(hWnd: HWND; nIDEvent: UINT_PTR; uElapse: UINT; lpTimerFunc: NativeInt): UINT_PTR;
+function SetTimer(hWnd: LongWord; nIDEvent, uElapse: LongWord; lpTimerFunc: LongWord): LongWord;
 external 'SetTimer@user32.dll stdcall';
 
-procedure CompTimerProc(Arg1: HWND; Arg2: UINT; Arg3: UINT_PTR; Arg4: DWORD);
+procedure CompTimerProc(Arg1, Arg2, Arg3, Arg4: LongWord);
 var
   Raw: AnsiString;
   Txt: String;
