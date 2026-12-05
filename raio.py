@@ -6077,9 +6077,81 @@ class App:
         self.root.destroy()
 
 
+COMPONENT_WEIGHT = {"yt-dlp": 20, "deno": 40, "ffmpeg": 190}      # tamanhos aproximados (MB): peso de cada um na barra
+COMPONENT_SHORT = {"yt-dlp": "yt-dlp", "deno": "Deno", "ffmpeg": "ffmpeg"}
+
+
+def _progress_write(path, pct, text):
+    """Grava "porcentagem|texto" no arquivo que o instalador lê (atomicamente, para ele nunca ler pela metade).
+    Texto na página de código do Windows (é assim que o Inno Setup lê arquivos de texto simples)."""
+    try:
+        enc = "mbcs" if sys.platform.startswith("win") else "utf-8"
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding=enc, errors="replace") as f:
+            f.write(f"{int(pct)}|{text}")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def install_components_headless(names, progress_path, stale_after=15):
+    """Baixa os componentes SEM janela, informando o andamento no arquivo `progress_path` (o instalador mostra na
+    própria tela de instalação). O instalador regrava `progress_path + ".alive"` várias vezes por segundo; se ele
+    parar de fazer isso (instalação cancelada/fechada), o download é interrompido. Retorna True se concluiu."""
+    from types import SimpleNamespace
+    inst = ComponentInstaller.__new__(ComponentInstaller)
+    inst.app, inst.on_done, inst.names = SimpleNamespace(root=None), None, list(names)
+    inst.q, inst.cancel_flag = queue.Queue(), threading.Event()
+    by_label = {v: k for k, v in ComponentInstaller.LABEL.items()}
+    total_w = sum(COMPONENT_WEIGHT.get(n, 30) for n in inst.names) or 1
+    alive = progress_path + ".alive"
+    seen_alive, last_write, result = False, 0.0, (False, "")
+    threading.Thread(target=inst._worker, daemon=True).start()
+    while True:
+        try:
+            ev = inst.q.get(timeout=0.25)
+        except queue.Empty:
+            ev = None
+        if os.path.exists(alive):          # o instalador está vivo e olhando
+            seen_alive = True
+            if time.time() - os.path.getmtime(alive) > stale_after:
+                inst.cancel_flag.set()
+        elif seen_alive:                   # o arquivo sumiu: o instalador acabou
+            inst.cancel_flag.set()
+        if ev is None:
+            continue
+        if ev[0] == "prog":
+            _, label, got, total = ev
+            name = by_label.get(label, "")
+            idx = inst.names.index(name) if name in inst.names else 0
+            done_w = sum(COMPONENT_WEIGHT.get(n, 30) for n in inst.names[:idx])
+            frac = got / total if total else 0.0
+            pct = min(99, (done_w + frac * COMPONENT_WEIGHT.get(name, 30)) * 100 / total_w)
+            if time.time() - last_write >= 0.2:
+                last_write = time.time()
+                txt = (f"Baixando os componentes de vídeo: {COMPONENT_SHORT.get(name, name)} ({idx + 1} de {len(inst.names)})"
+                       f" - {pt(fmt_size(got))}" + (f" de {pt(fmt_size(total))}" if total else ""))
+                _progress_write(progress_path, pct, txt)
+        elif ev[0] == "work":
+            name = by_label.get(ev[1], "")
+            upto = inst.names.index(name) + 1 if name in inst.names else len(inst.names)
+            pct = min(99, sum(COMPONENT_WEIGHT.get(n, 30) for n in inst.names[:upto]) * 100 / total_w)
+            _progress_write(progress_path, pct, f"Instalando {COMPONENT_SHORT.get(name, name or 'componente')}...")
+        elif ev[0] == "done":
+            result = (ev[1], ev[2])
+            break
+    if result[0]:
+        _progress_write(progress_path, 100, "Componentes de vídeo instalados.")
+    else:
+        _progress_write(progress_path, 0, "Componentes de vídeo não instalados (" + (result[1] or "erro")[:120] + ").")
+    log(f"--install-components (sem janela): {'concluído' if result[0] else 'falhou: ' + str(result[1])}")
+    return bool(result[0])
+
+
 def install_components_cli():
     """Raio.exe --install-components: chamado pelo instalador (installer.iss) no fim da instalação.
-    Abre só a janela de progresso do ComponentInstaller (sem a janela principal) e baixa o que faltar
+    Com --progress-file=CAMINHO baixa sem janela e o instalador mostra o andamento na própria tela; sem isso
+    (ou se o instalador não responder), abre a janela de progresso do ComponentInstaller. Baixa o que faltar
     em ~/.raio/bin. Se já estiver tudo instalado, não faz nada."""
     if not sys.platform.startswith("win"):
         return
@@ -6088,6 +6160,18 @@ def install_components_cli():
     if not missing:
         log("--install-components: todos os componentes já estavam instalados")
         return
+    pf = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--progress-file=")), "")
+    if pf:
+        # o instalador começa a regravar "<arquivo>.alive" bem antes de chamar o Raio; se não houver sinal dele em
+        # poucos segundos (instalador de outra versão), cai para a janela de progresso normal
+        t0 = time.time()
+        while time.time() - t0 < 4 and not os.path.exists(pf + ".alive"):
+            time.sleep(0.2)
+        if os.path.exists(pf + ".alive"):
+            log(f"--install-components: baixando {', '.join(missing)} (progresso na tela do instalador)")
+            install_components_headless(missing, pf)
+            return
+        log("--install-components: instalador não respondeu; usando a janela de progresso")
     root = tk.Tk()
     root.withdraw()
     set_app_icon(root)
