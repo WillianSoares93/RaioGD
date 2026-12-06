@@ -243,6 +243,7 @@ async function sendToPyDM(url, referrer, extra) {
   const r = await fetch(API + "/add", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
+    signal: AbortSignal.timeout(15000),   // o Raio confere o link (até ~8 s) antes de responder
     body: JSON.stringify({
       url, referrer: referrer || "", cookie, userAgent: navigator.userAgent, ...(extra || {})
     })
@@ -250,21 +251,52 @@ async function sendToPyDM(url, referrer, extra) {
   return r.ok;
 }
 
-// Captura automática de downloads
-chrome.downloads.onCreated.addListener(async (item) => {
-  const mods = Date.now() - lastMods.t < MODS_TTL ? lastMods.mods : "";
-  if (!(await isEnabled())) return;
-  const url = item.finalUrl || item.url;
-  if (!/^https?:/i.test(url)) return;          // ignora blob:, data:, file:
-  const filename = (item.filename || "").split(/[\\/]/).pop();
+// Captura automática de downloads.
+// O navegador só avisa de um download depois de criá-lo (onCreated). Por isso a consulta ao Raio é feita em
+// onDeterminingFilename: enquanto a extensão não chamar suggest(), o navegador mantém o download parado na etapa do
+// nome do arquivo (o Chrome/Edge só concluem o download quando todos os ouvintes respondem). Se o Raio assume, o
+// download é cancelado antes de aparecer; se o Raio recusa ou está fechado, suggest() libera e o navegador baixa normal.
+const handledDownloads = new Set();    // downloads já tratados em onDeterminingFilename (para o plano B)
+
+async function handOverToRaio(item) {
+  // true = o Raio assumiu o download. Qualquer problema (Raio fechado, recusa, erro) = false: o navegador baixa.
   try {
-    if (await sendToPyDM(url, item.referrer, { mods, filename, mime: item.mime || "" })) {
-      await chrome.downloads.cancel(item.id);   // cancela o download do navegador
-      await chrome.downloads.erase({ id: item.id });
-    }
+    if (!(await isEnabled())) return false;
+    const mods = Date.now() - lastMods.t < MODS_TTL ? lastMods.mods : "";
+    const url = item.finalUrl || item.url;
+    if (!/^https?:/i.test(url)) return false;          // ignora blob:, data:, file:
+    const filename = (item.filename || "").split(/[\\/]/).pop();
+    return await sendToPyDM(url, item.referrer, { mods, filename, mime: item.mime || "" });
   } catch (e) {
-    // Raio fechado: o navegador continua o download normalmente
+    return false;
   }
+}
+
+async function dropBrowserDownload(id) {
+  try { await chrome.downloads.cancel(id); } catch (e) {}
+  try { await chrome.downloads.erase({ id }); } catch (e) {}
+}
+
+chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+  if (item.byExtensionId) return;                      // downloads feitos por extensões seguem normalmente
+  handledDownloads.add(item.id);
+  setTimeout(() => handledDownloads.delete(item.id), 120000);
+  (async () => {
+    if (await handOverToRaio(item)) await dropBrowserDownload(item.id);
+    try { suggest(); } catch (e) {}                     // sempre responde: sem isso o download ficaria parado
+  })();
+  return true;                                         // resposta assíncrona
+});
+
+// Plano B: se o onDeterminingFilename não chegou a avisar (não deveria acontecer), trata como antes.
+chrome.downloads.onCreated.addListener((item) => {
+  if (item.byExtensionId) return;
+  setTimeout(async () => {
+    if (handledDownloads.has(item.id)) return;
+    const [cur] = await chrome.downloads.search({ id: item.id }).catch(() => []);
+    if (!cur || cur.state !== "in_progress") return;   // já terminou, foi cancelado ou apagado
+    if (await handOverToRaio(cur)) await dropBrowserDownload(cur.id);
+  }, 2500);
 });
 
 // ---------- menu de clique direito (configurado nas Opções do Raio) ----------
