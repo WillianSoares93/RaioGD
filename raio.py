@@ -380,6 +380,7 @@ def is_cloudflare_block(ex):
 # vez de repetir o pedido (alguns links são de uso único ou limitados).
 PROBE_CACHE = {}
 PROBE_CACHE_TTL = 120
+PROBE_CTYPE = {}        # url -> Content-Type da última verificação (para distinguir "arquivo" de "página")
 # Sites que bloquearam o Raio (Cloudflare): por 10 min os links deles voltam direto para o navegador.
 BLOCKED_HOSTS = {}
 BLOCKED_TTL = 600
@@ -416,6 +417,9 @@ def probe(url, headers=None, timeout=20, use_cache=True):
         elif cl:
             size = int(cl)
             resumable = "bytes" in (r.headers.get("Accept-Ranges") or "").lower() and r.status == 200 and not cr
+        if len(PROBE_CTYPE) > 200:
+            PROBE_CTYPE.clear()
+        PROBE_CTYPE[url] = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         cd = r.headers.get("Content-Disposition", "")
         name = None
         m = re.search(r"filename\*=(?:UTF-8'')?([^;]+)", cd, re.I)
@@ -1097,7 +1101,7 @@ class Download:
             os.makedirs(self.folder, exist_ok=True)
             if not self.probed:
                 size, resumable, name = probe(self.url, self.headers)
-                self.size, self.resumable = size, resumable
+                self.size, self.resumable = size or 0, resumable      # None (servidor sem Content-Length) = 0 = desconhecido
                 self.name = self.name or name  # se o usuário já escolheu um nome, ele é mantido
                 self.probed = True
                 self.dlog(f"verificado: {fmt_size(size, 2) if size else 'tamanho desconhecido'}, "
@@ -1755,7 +1759,20 @@ class Bridge(BaseHTTPRequestHandler):
         self._send(200, {"app": "Raio", "version": 1})
 
     @staticmethod
-    def _blocked_by_server(url, headers):
+    def _is_page_not_file(ctype, mime, filename):
+        """True se o endereço devolve uma página HTML mas o navegador diz que o download é outra coisa (PDF, ZIP...).
+        É o caso do "Salvar como PDF"/"Imprimir" do próprio navegador: o download não existe no servidor, só no
+        navegador. O Raio não consegue baixar isso, então deixa o navegador salvar."""
+        if ctype not in ("text/html", "application/xhtml+xml"):
+            return False
+        mime = (mime or "").split(";")[0].strip().lower()
+        if mime:
+            return mime not in ("text/html", "application/xhtml+xml")
+        ext = os.path.splitext(filename or "")[1].lower()
+        return ext not in ("", ".html", ".htm", ".xhtml", ".php", ".asp", ".aspx", ".jsp")
+
+    @staticmethod
+    def _blocked_by_server(url, headers, mime="", filename=""):
         """Confere o link antes de o Raio assumir o download. Retorna o motivo se o servidor recusa o Raio (HTTP
         401/403/429, como o bloqueio do Cloudflare que deixa passar só o navegador); senão "". Falhas de rede e
         outros erros não contam: seguem o caminho normal (a janela do Raio mostra o erro)."""
@@ -1777,6 +1794,10 @@ class Bridge(BaseHTTPRequestHandler):
             return why
         except Exception:
             return ""
+        if Bridge._is_page_not_file(PROBE_CTYPE.get(url, ""), mime, filename):
+            log(f"Devolvido ao navegador: {host}: o endereço é uma página, não um arquivo "
+                f"(navegador: {mime or filename or '?'}; servidor: {PROBE_CTYPE.get(url)})")
+            return "o endereço é uma página, não um arquivo"
         PROBE_CACHE[url] = (time.time(), res)
         return ""
 
@@ -1852,7 +1873,7 @@ class Bridge(BaseHTTPRequestHandler):
                     return self._send(409, {"ok": False, "ignored": why})
                 forced = bool(j.get("manual")) or (clean(j.get("mods")) and clean(j.get("mods")) == s["keys"]["force"])
                 if not forced:
-                    why = self._blocked_by_server(url, h)
+                    why = self._blocked_by_server(url, h, clean(j.get("mime")), clean(j.get("filename")))
                     if why:      # o servidor bloqueia o Raio: 409 = a extensão não cancela e o navegador baixa normalmente
                         return self._send(409, {"ok": False, "ignored": why})
             INBOX.put({"url": url, "headers": h})
