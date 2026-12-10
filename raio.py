@@ -1374,6 +1374,71 @@ def ytdlp_base(s, url, headers=None):
 
 _FMT_CACHE = {}
 
+PLAYLIST_MAX = 300      # máximo de faixas lidas de uma playlist (os "mixes" do YouTube não têm fim)
+
+
+def playlist_kind(url):
+    """'playlist' = endereço de uma playlist; 'video+playlist' = vídeo aberto dentro de uma playlist; '' = nenhum."""
+    try:
+        if not _is_youtube(url):
+            return ""
+        p = urllib.parse.urlparse(url)
+        q = urllib.parse.parse_qs(p.query)
+    except ValueError:
+        return ""
+    if not (q.get("list") or [""])[0]:
+        return ""
+    if p.path.rstrip("/") == "/playlist":
+        return "playlist"
+    one_video = q.get("v") or p.path.startswith(("/watch", "/shorts/", "/live/")) or (p.hostname or "") == "youtu.be"
+    return "video+playlist" if one_video else "playlist"
+
+
+def playlist_url(url):
+    """Endereço canônico da playlist (tira o vídeo do meio, para o yt-dlp ler a playlist e não só o vídeo)."""
+    p = urllib.parse.urlparse(url)
+    host = p.hostname if (p.hostname or "").startswith("music.") else "www.youtube.com"
+    return f"https://{host}/playlist?list={urllib.parse.quote(urllib.parse.parse_qs(p.query)['list'][0])}"
+
+
+def safe_folder_name(name, default="Playlist"):
+    n = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name or "").strip(" .")
+    return n[:100] or default
+
+
+def playlist_probe(url, headers, s):
+    """Lista as faixas de uma playlist sem baixar nada (yt-dlp --flat-playlist): título, dono e, para cada item,
+    posição, id, título e duração. Itens privados/apagados vêm marcados como indisponíveis (ok=False)."""
+    cmd = [c for c in ytdlp_base(s, url, headers) if c != "--no-playlist"]
+    cmd += ["--flat-playlist", "--playlist-end", str(PLAYLIST_MAX), "--ignore-errors", "-J", url]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=180, stdin=subprocess.DEVNULL, creationflags=NOWIN)
+    except subprocess.TimeoutExpired:
+        raise MediaError("Tempo esgotado ao ler a playlist.")
+    if not r.stdout.strip():
+        raise MediaError(_last_error(r.stderr) or "Não foi possível ler esta playlist.")
+    try:
+        info = json.loads(r.stdout)
+    except ValueError:
+        raise MediaError("Resposta inesperada do yt-dlp.")
+    entries = [e for e in (info.get("entries") or []) if e]
+    if not entries:
+        raise MediaError("Esta playlist está vazia ou é privada (listas privadas pedem login no navegador).")
+    tracks = []
+    for i, e in enumerate(entries, 1):
+        vid = e.get("id") or ""
+        link = e.get("url") or e.get("webpage_url") or ""
+        if not str(link).startswith("http"):
+            link = f"https://www.youtube.com/watch?v={vid}" if vid else ""
+        title = (e.get("title") or "").strip() or f"Faixa {i}"
+        gone = bool(re.match(r"^\[(private|deleted) video\]", title, re.I)) or e.get("availability") in ("private", "needs_auth")
+        dur = e.get("duration")
+        tracks.append({"n": i, "id": vid, "title": title, "url": link, "ok": bool(link) and not gone,
+                       "dur": int(dur) if isinstance(dur, (int, float)) else None})
+    return {"title": info.get("title") or "Playlist", "uploader": info.get("uploader") or info.get("channel") or "",
+            "tracks": tracks, "capped": len(tracks) >= PLAYLIST_MAX, "mix": str(info.get("id") or "").startswith("RD")}
+
 
 def media_probe(url, headers, s):
     """Pergunta ao yt-dlp quais formatos o vídeo tem (JSON). Guarda o resultado por 5 minutos."""
@@ -1555,7 +1620,8 @@ class MediaDownload(Download):
                     cmd += ["--embed-thumbnail", "--convert-thumbnails", "jpg"]
         if m.get("overwrite"):
             cmd += ["--force-overwrites"]
-        cmd += ["-o", f"%(title)s{suffix}.%(ext)s"]
+        prefix = str(m.get("prefix") or "").replace("%", "%%")   # "01 - " nas faixas de uma playlist
+        cmd += ["-o", f"{prefix}%(title)s{suffix}.%(ext)s"]
         lims = [k for k in (self.limit_kbps, GLOBAL["kbps"]) if k > 0]
         if lims:
             cmd += ["--limit-rate", f"{min(lims)}K"]
@@ -1714,6 +1780,8 @@ def looks_like_download(text, s):
     de tipos de arquivos das Opções (ou é uma extensão que não seja de página web)."""
     if not text or re.search(r"\s", text) or not re.match(r"^https?://\S+$", text):
         return False
+    if playlist_kind(text) == "playlist":
+        return True
     ext = os.path.splitext(urllib.parse.unquote(urllib.parse.urlparse(text).path))[1].lstrip(".").upper()
     if not ext:
         return False
@@ -4781,6 +4849,231 @@ class SchedulerDialog:
         self.app.start_queue(scheduled=True)
 
 
+class PlaylistDialog:
+    """Playlist do YouTube: lê as faixas (yt-dlp), deixa escolher quais baixar, o formato e a pasta, e põe cada faixa
+    na lista como um download de áudio/vídeo comum (silencioso: sem uma janela de progresso por faixa)."""
+
+    VIDEO_CHOICES = (("v1080", "Vídeo · até 1080p"), ("v720", "Vídeo · até 720p"), ("v480", "Vídeo · até 480p"))
+
+    def __init__(self, app, url, headers=None):
+        self.app, self.url, self.headers = app, url, headers or {}
+        self.pl, self.checked, self.q, self.closed = None, {}, queue.Queue(), False
+        win = self.win = tk.Toplevel(app.root)
+        win.title("Playlist do YouTube")
+        win.transient(app.root)
+        win.protocol("WM_DELETE_WINDOW", self.close)
+        win.bind("<Escape>", self.on_escape)
+        self.body = ttk.Frame(win, padding=12)
+        self.body.pack(fill="both", expand=True)
+        ttk.Label(self.body, text="Lendo a playlist... (pode levar alguns segundos)").pack(pady=(14, 8), padx=30)
+        pb = ttk.Progressbar(self.body, mode="indeterminate", length=320)
+        pb.pack(pady=4)
+        pb.start(12)
+        ttk.Button(self.body, text="Cancelar", command=self.close).pack(pady=(10, 6))
+        center_front(win)
+        threading.Thread(target=self._probe, daemon=True).start()
+        self.poll()
+
+    def on_escape(self, _e=None):
+        self.close()
+
+    def close(self):
+        self.closed = True
+        try:
+            self.win.destroy()
+        except tk.TclError:
+            pass
+
+    def _probe(self):
+        try:
+            u = playlist_url(self.url) if playlist_kind(self.url) == "video+playlist" else self.url
+            self.q.put(("ok", playlist_probe(u, self.headers, self.app.settings)))
+        except MediaError as ex:
+            self.q.put(("err", str(ex)))
+        except Exception as ex:
+            self.q.put(("err", f"{ex!r}"))
+
+    def poll(self):
+        if self.closed:
+            return
+        try:
+            kind, val = self.q.get_nowait()
+        except queue.Empty:
+            self.win.after(150, self.poll)
+            return
+        if kind == "ok":
+            self.pl = val
+            self.build()
+            return
+        self.close()
+        if val == "no_engine":
+            self.app._comp_ask = 0
+            self.app.offer_components()
+        else:
+            messagebox.showerror("Playlist do YouTube", val, parent=self.app.root)
+
+    @staticmethod
+    def _mmss(sec):
+        if not sec:
+            return ""
+        h, rest = divmod(int(sec), 3600)
+        m, sc = divmod(rest, 60)
+        return f"{h}:{m:02d}:{sc:02d}" if h else f"{m}:{sc:02d}"
+
+    def build(self):
+        for w in self.body.winfo_children():
+            w.destroy()
+        from tkinter import font as tkfont
+        pl, s = self.pl, self.app.settings
+        v, cats = s["video"], s["categories"]
+        self.checked = {t["n"]: t["ok"] for t in pl["tracks"]}
+        head = ttk.Frame(self.body)
+        head.pack(fill="x")
+        bold = tkfont.nametofont("TkDefaultFont").copy()
+        bold.configure(weight="bold", size=bold.cget("size") + 1)
+        ttk.Label(head, text=pl["title"], font=bold).pack(anchor="w")
+        ttk.Label(head, text=f"{len(pl['tracks'])} faixa(s)" + (f" · {pl['uploader']}" if pl["uploader"] else "")).pack(anchor="w")
+        if pl["mix"] or pl["capped"]:
+            ttk.Label(head, foreground="#a05000", wraplength=620, justify="left",
+                      text=("Esta é uma lista de mix/rádio do YouTube, que não tem fim: foram lidas só as primeiras "
+                            if pl["mix"] else "A playlist é grande: foram lidas só as primeiras ") +
+                           f"{len(pl['tracks'])} faixas.").pack(anchor="w", pady=(4, 0))
+
+        opt = ttk.Frame(self.body)
+        opt.pack(fill="x", pady=(10, 4))
+        fmts = [(i, AUDIO_PRESETS[i]["label"]) for i in v["audio_formats"] if i in AUDIO_PRESETS] or \
+               [("mp3-320", AUDIO_PRESETS["mp3-320"]["label"])]
+        fmts += list(self.VIDEO_CHOICES)
+        self.fmt_ids = [i for i, _ in fmts]
+        self.fmt = tk.StringVar(value=fmts[0][1])
+        ttk.Label(opt, text="Formato:").grid(row=0, column=0, sticky="w")
+        cb = ttk.Combobox(opt, textvariable=self.fmt, values=[l for _, l in fmts], state="readonly", width=24)
+        cb.grid(row=0, column=1, sticky="w", padx=(6, 18))
+        self.cat_touched = False
+        self.cat = tk.StringVar(value=v["audio_cat"] if v["audio_cat"] in cats else next(iter(cats)))
+        ttk.Label(opt, text="Categoria:").grid(row=0, column=2, sticky="w")
+        cc = ttk.Combobox(opt, textvariable=self.cat, values=list(cats), state="readonly", width=18)
+        cc.grid(row=0, column=3, sticky="w", padx=6)
+        self.sub = tk.BooleanVar(value=True)
+        self.num = tk.BooleanVar(value=True)
+        ttk.Checkbutton(opt, text="Criar uma pasta com o nome da playlist", variable=self.sub,
+                        command=self.refresh).grid(row=1, column=0, columnspan=4, sticky="w", pady=(6, 0))
+        ttk.Checkbutton(opt, text="Numerar as faixas (01 - nome, 02 - nome...)", variable=self.num
+                        ).grid(row=2, column=0, columnspan=4, sticky="w")
+        self.dest = ttk.Label(opt, foreground="#555")
+        self.dest.grid(row=3, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        cb.bind("<<ComboboxSelected>>", self.on_format)
+        cc.bind("<<ComboboxSelected>>", self.on_category)
+
+        tf = ttk.Frame(self.body)
+        tf.pack(fill="both", expand=True, pady=(6, 4))
+        self.tree = ttk.Treeview(tf, columns=("sel", "n", "title", "dur"), show="headings", selectmode="none", height=14)
+        for c, txt, w, anc in (("sel", "", 34, "center"), ("n", "#", 40, "e"), ("title", "Título", 480, "w"),
+                               ("dur", "Duração", 70, "e")):
+            self.tree.heading(c, text=txt)
+            self.tree.column(c, width=w, anchor=anc, stretch=(c == "title"))
+        sb = ttk.Scrollbar(tf, command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.tree.tag_configure("off", foreground="#999")
+        for t in pl["tracks"]:
+            self.tree.insert("", "end", iid=str(t["n"]), values=("", t["n"], t["title"] + ("" if t["ok"] else "  (indisponível)"),
+                                                                   self._mmss(t["dur"])))
+        self.tree.bind("<Button-1>", self.on_click)
+        self.tree.bind("<space>", self.on_space)
+        self.tree.bind("<Double-1>", self.on_double)
+
+        bar = ttk.Frame(self.body)
+        bar.pack(fill="x", pady=(2, 0))
+        ttk.Button(bar, text="Marcar todas", command=self.mark_all).pack(side="left")
+        ttk.Button(bar, text="Desmarcar todas", command=self.mark_none).pack(side="left", padx=6)
+        self.count = ttk.Label(bar)
+        self.count.pack(side="left", padx=12)
+        ttk.Button(bar, text="Cancelar", width=12, command=self.close).pack(side="right")
+        self.go_btn = ttk.Button(bar, text="Baixar", width=18, command=self.go)
+        self.go_btn.pack(side="right", padx=6)
+        self.refresh()
+        self.win.geometry("")
+        center_front(self.win)
+
+    # ----- estado -----
+    def on_format(self, _e=None):
+        if self.cat_touched:
+            return
+        v, cats = self.app.settings["video"], self.app.settings["categories"]
+        want = v["video_cat"] if self.fmt_ids[self.fmt_index()].startswith("v") else v["audio_cat"]
+        if want in cats:
+            self.cat.set(want)
+        self.refresh()
+
+    def on_category(self, _e=None):
+        self.cat_touched = True
+        self.refresh()
+
+    def fmt_index(self):
+        return [self._label_of(i) for i in self.fmt_ids].index(self.fmt.get())
+
+    def _label_of(self, mid):
+        return AUDIO_PRESETS[mid]["label"] if mid in AUDIO_PRESETS else dict(self.VIDEO_CHOICES)[mid]
+
+    def folder(self):
+        cats = self.app.settings["categories"]
+        base = cats[self.cat.get()]["folder"] if self.cat.get() in cats else DEFAULT_FOLDER
+        return os.path.join(base, safe_folder_name(self.pl["title"])) if self.sub.get() else base
+
+    def refresh(self):
+        n = sum(1 for t in self.pl["tracks"] if self.checked.get(t["n"]))
+        for t in self.pl["tracks"]:
+            self.tree.set(str(t["n"]), "sel", "—" if not t["ok"] else ("☑" if self.checked[t["n"]] else "☐"))
+            self.tree.item(str(t["n"]), tags=() if (t["ok"] and self.checked[t["n"]]) else ("off",))
+        self.count.configure(text=f"{n} de {len(self.pl['tracks'])} selecionada(s)")
+        self.go_btn.configure(text=f"Baixar {n} faixa(s)" if n else "Baixar", state="normal" if n else "disabled")
+        self.dest.configure(text="Salvar em: " + self.folder())
+
+    def toggle(self, iid):
+        t = next((x for x in self.pl["tracks"] if str(x["n"]) == iid), None)
+        if t and t["ok"]:
+            self.checked[t["n"]] = not self.checked[t["n"]]
+            self.refresh()
+
+    def on_click(self, e):
+        if self.tree.identify_region(e.x, e.y) == "cell" and self.tree.identify_column(e.x) == "#1":
+            self.toggle(self.tree.identify_row(e.y))
+            return "break"
+
+    def on_double(self, e):
+        if self.tree.identify_region(e.x, e.y) == "cell" and self.tree.identify_column(e.x) != "#1":
+            self.toggle(self.tree.identify_row(e.y))
+
+    def on_space(self, _e):
+        for iid in self.tree.selection() or ([self.tree.focus()] if self.tree.focus() else []):
+            self.toggle(iid)
+        return "break"
+
+    def mark_all(self):
+        self.mark(True)
+
+    def mark_none(self):
+        self.mark(False)
+
+    def mark(self, on):
+        for t in self.pl["tracks"]:
+            self.checked[t["n"]] = bool(on and t["ok"])
+        self.refresh()
+
+    def go(self):
+        sel = [t for t in self.pl["tracks"] if self.checked.get(t["n"])]
+        if not sel:
+            return
+        mid = self.fmt_ids[self.fmt_index()]
+        added, skipped = self.app.add_playlist(self.pl, sel, mid, self.cat.get(), self.sub.get(), self.num.get())
+        self.close()
+        if skipped:
+            messagebox.showinfo("Raio", f"{added} faixa(s) adicionada(s) à lista.\n"
+                                        f"{skipped} já estava(m) na lista e foi(ram) ignorada(s).", parent=self.app.root)
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -4846,6 +5139,7 @@ class App:
         t = sub("Tarefas")
         item(t, None, "Adicionar novo download...", self.add_dialog, "Ctrl+N")
         item(t, None, "Adicionar download em lote...", self.batch_dialog)
+        item(t, None, "Baixar playlist do YouTube...", self.playlist_dialog)
         item(t, None, "Adicionar da área de transferência", self.add_from_clipboard, "Ctrl+V")
         t.add_separator()
         item(t, None, "Exportar lista de downloads...", self.export_list)
@@ -5354,8 +5648,8 @@ class App:
                 messagebox.showerror("Erro", "Informe uma URL válida (http/https).", parent=win)
                 return
             win.destroy()
-            if self.check_duplicate(u):
-                self.open_info(u)
+            if playlist_kind(u) == "playlist" or self.check_duplicate(u):
+                self.open_url(u)
 
         ttk.Button(f, text="OK", command=ok).grid(row=2, column=0, sticky="e", pady=(8, 0), padx=4)
         ttk.Button(f, text="Cancelar", command=win.destroy).grid(row=2, column=1, sticky="w",
@@ -5364,6 +5658,105 @@ class App:
         win.bind("<Escape>", lambda _e: win.destroy())
         e.focus()
         e.select_range(0, "end")
+
+    pl_jobs = None      # playlists em andamento (para o resumo no fim)
+
+    def open_url(self, url, headers=None):
+        """Abre o fluxo certo para um endereço: playlist do YouTube (janela da playlist) ou arquivo comum."""
+        kind = playlist_kind(url)
+        if kind == "video+playlist":
+            r = messagebox.askyesnocancel("Playlist do YouTube",
+                                          "Este vídeo faz parte de uma playlist.\n\n"
+                                          "Sim = baixar a playlist completa\nNão = baixar só este vídeo",
+                                          parent=self.root)
+            if r is None:
+                return
+            kind = "playlist" if r else ""
+        if kind:
+            self.open_playlist(url, headers)
+        else:
+            self.open_info(url, headers)
+
+    def open_playlist(self, url, headers=None):
+        if not media_tools(self.settings)["ytdlp"]:
+            self._comp_ask = 0
+            self.offer_components()
+            return
+        PlaylistDialog(self, url, headers)
+
+    def playlist_dialog(self):
+        """Menu Tarefas > Baixar playlist do YouTube: pede o endereço e abre a janela da playlist."""
+        clip = ""
+        try:
+            c = self.root.clipboard_get().strip()
+            if playlist_kind(c):
+                clip = c
+        except tk.TclError:
+            pass
+        u = (simpledialog.askstring("Playlist do YouTube", "Endereço (URL) da playlist:", initialvalue=clip,
+                                    parent=self.root) or "").strip()
+        if not u:
+            return
+        if not playlist_kind(u):
+            messagebox.showerror("Playlist do YouTube", "Este endereço não é de uma playlist do YouTube "
+                                 "(o endereço precisa ter \"list=...\").", parent=self.root)
+            return
+        self.open_playlist(u)
+
+    def add_playlist(self, pl, tracks, mid, cat, subfolder, numbering):
+        """Põe as faixas escolhidas na lista, uma por download (silenciosos). Retorna (adicionadas, ignoradas)."""
+        cats = self.settings["categories"]
+        audio = not mid.startswith("v")
+        if cat not in cats:
+            cat = category_for("x.mp3" if audio else "x.mp4", cats)
+        folder = cats[cat]["folder"]
+        if subfolder:
+            folder = os.path.join(folder, safe_folder_name(pl["title"]))
+        if audio:
+            ext, suffix, kbps = (AUDIO_PRESETS[mid]["ext"] if mid in AUDIO_PRESETS else "m4a"), "", \
+                                AUDIO_PRESETS.get(mid, {}).get("kbps", 0)
+        else:
+            h = int(mid[1:])
+            ext, suffix, kbps = ("mkv" if h > 1080 else "mp4"), f" [{h}p]", 0
+        width = max(2, len(str(len(pl["tracks"]))))
+        job = uuid.uuid4().hex[:8]
+        have = {(d.url, d.media.get("id")) for d in self.items if isinstance(d, MediaDownload)}
+        added = skipped = 0
+        for t in tracks:
+            if (t["url"], mid) in have:
+                skipped += 1
+                continue
+            prefix = f"{t['n']:0{width}d} - " if numbering else ""
+            d = MediaDownload(t["url"], folder, 1, {}, media={"id": mid, "title": t["title"], "quiet": True,
+                                                              "playlist": job, "prefix": prefix})
+            d.name = f"{prefix}{t['title']}{suffix}.{ext}"
+            d.size = int(t["dur"] * kbps * 125) if (t.get("dur") and kbps) else None
+            d.category, d.status = cat, "Na fila"
+            self.items.append(d)
+            added += 1
+        if added:
+            if self.pl_jobs is None:
+                self.pl_jobs = {}
+            self.pl_jobs[job] = {"title": pl["title"], "folder": folder}
+            self.save()
+            log(f"Playlist adicionada: {pl['title'][:60]} ({added} faixas, {mid})")
+        return added, skipped
+
+    def check_playlists(self):
+        """Quando todas as faixas de uma playlist terminam (ou dão erro), mostra um resumo só."""
+        for job, info in list((self.pl_jobs or {}).items()):
+            items = [d for d in self.items if isinstance(d, MediaDownload) and d.media.get("playlist") == job]
+            if not items:
+                self.pl_jobs.pop(job, None)      # o usuário apagou todas
+                continue
+            if any(d.status not in ("Concluído", "Erro") for d in items):
+                continue
+            self.pl_jobs.pop(job, None)
+            ok = sum(d.status == "Concluído" for d in items)
+            msg = f"Playlist \"{info['title']}\":\n{ok} de {len(items)} faixa(s) baixada(s)" + \
+                  (f"; {len(items) - ok} com erro (veja a coluna Status)." if ok < len(items) else ".")
+            if messagebox.askyesno("Playlist concluída", msg + "\n\nAbrir a pasta?", parent=self.root):
+                self._open(info["folder"])
 
     def add_media(self, m):
         """Coloca na lista um vídeo/áudio escolhido no painel da extensão."""
@@ -5660,8 +6053,8 @@ class App:
             messagebox.showinfo("Raio", "Não há nenhum endereço (http/https) na área de transferência.",
                                 parent=self.root)
         elif len(urls) == 1:
-            if self.check_duplicate(urls[0]):
-                self.open_info(urls[0])
+            if playlist_kind(urls[0]) == "playlist" or self.check_duplicate(urls[0]):
+                self.open_url(urls[0])
         else:
             self.batch_dialog(urls)
         return "break"
@@ -5817,6 +6210,8 @@ class App:
         dlg = self.progress.get(id(d))
         if dlg:
             dlg.close()
+        if getattr(d, "media", {}).get("quiet"):
+            return      # faixa de playlist: o resumo é um só, no fim (check_playlists)
         show = d.show_msg if d.show_msg is not None else self.notify_var.get()
         if show:
             CompleteDialog(self, d)
@@ -5924,9 +6319,12 @@ class App:
                 d.start()
                 active.append(d)
                 try:
-                    self.open_progress(d)   # janela de progresso ao iniciar
+                    if not getattr(d, "media", {}).get("quiet"):    # faixas de playlist não abrem uma janela cada
+                        self.open_progress(d)   # janela de progresso ao iniciar
                 except Exception:
                     pass   # uma falha na janela nunca deve derrubar o laço principal
+        if self.pl_jobs:
+            self.root.after_idle(self.check_playlists)
         total_speed = 0
         for d in self.items:
             if d.status == "Concluído":
@@ -6003,7 +6401,10 @@ class App:
         if not changed or not looks_like_download(c, self.settings):
             return
         log(f"Área de transferência: link detectado {c[:120]}")
-        if self.settings["clip_auto"]:   # início automático, sem perguntar
+        if playlist_kind(c) == "playlist":    # playlist: sempre abre a janela da playlist (escolher faixas e formato)
+            if messagebox.askyesno("Raio", f"Baixar esta playlist do YouTube?\n\n{c[:100]}"):
+                self.open_playlist(c)
+        elif self.settings["clip_auto"]:   # início automático, sem perguntar
             if self.check_duplicate(c):
                 self.add_silent(c, {}, True)
         elif messagebox.askyesno("Raio", f"Baixar este link?\n\n{c[:100]}"):
