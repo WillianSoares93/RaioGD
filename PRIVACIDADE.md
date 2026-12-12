@@ -1,6 +1,6 @@
 # Política de Privacidade — Extensão "Raio - Integração com o navegador"
 
-Última atualização: 7 de novembro de 2026
+Última atualização: 12 de dezembro de 2026
 
 Esta política descreve como a extensão **Raio - Integração com o navegador** (para Google Chrome e Microsoft Edge) trata
 informações. A extensão é parte do **Raio Gerenciador de Downloads**, aplicativo instalado no seu computador.
@@ -35,6 +35,22 @@ direito. Ela não mantém histórico de downloads, de endereços nem de cookies.
 O download em si é feito pelo aplicativo Raio, que se conecta aos sites dos arquivos que você escolheu. O aplicativo guarda
 a lista de downloads e as configurações no seu computador, na pasta do seu usuário, e não envia esses dados a servidores
 do desenvolvedor.
+
+### Classificação dos downloads e IA opcional
+O aplicativo organiza os downloads em categorias (por exemplo, Jogos, Programas, Cursos). Essa classificação por regras
+acontece **inteiramente no seu computador**: o Raio olha o nome do arquivo, o site de origem e, em compactados (ZIP, RAR,
+7z, TAR, ISO), a lista de nomes de dentro do arquivo, sem extrair nada.
+
+Existe ainda uma opção de **IA online, desligada por padrão** (Opções > Classificação). Só se você ligá-la e informar a
+**sua própria chave** da API da Anthropic, o aplicativo envia diretamente à API da Anthropic (`api.anthropic.com`),
+apenas para os downloads que as regras locais não souberem classificar:
+- o nome do arquivo e o domínio do site (não o endereço completo);
+- se você marcar essa opção separadamente, os nomes dos arquivos de dentro do compactado (até 40).
+
+O conteúdo dos arquivos nunca é enviado. Nada passa por servidores do desenvolvedor, e as consultas são cobradas na sua
+conta da Anthropic. A chave fica salva no arquivo de configurações do aplicativo, no seu computador. O tratamento dos
+dados enviados à API segue a política de privacidade da Anthropic. A **extensão do navegador não participa** dessa
+função e continua não enviando nada a servidores externos.
 
 ## Permissões do navegador e por que são necessárias
 - **downloads:** detectar um download iniciado no navegador, cancelá-lo e entregá-lo ao Raio.

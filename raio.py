@@ -26,6 +26,7 @@ encerra o programa, como antes.
 
 import os, re, json, time, threading, subprocess, sys, queue, copy, math, shutil, fnmatch, hashlib, glob, shlex, uuid
 import base64, io, http
+import unicodedata, posixpath, tarfile, lzma, zipfile, struct
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -457,7 +458,8 @@ def load_cfg():
          "exclude_addrs": [], "set_mtime": False, "ignore_mtime": False, "temp_folder": "",
          "show_start": True, "start_queue_only": False, "show_final_later": True, "show_final_batch": True,
          "dup_action": "ask", "manual_ua": UA, "progress_ui": dict(DEFAULT_PROGRESS_UI),
-         "antivirus": dict(DEFAULT_AV), "video": copy.deepcopy(DEFAULT_VIDEO)}
+         "antivirus": dict(DEFAULT_AV), "video": copy.deepcopy(DEFAULT_VIDEO),
+         "smart": copy.deepcopy(SMART_DEFAULT)}
     try:
         with open(CFG, encoding="utf-8") as f:
             j = json.load(f)
@@ -548,6 +550,19 @@ def load_cfg():
                     s["video"][k] = vd[k].strip()
             if isinstance(vd.get("audio_formats"), list):
                 s["video"]["audio_formats"] = [x for x in vd["audio_formats"] if x in AUDIO_PRESETS]
+        sm = j.get("smart")
+        if isinstance(sm, dict):
+            for k in ("enabled", "auto_create", "move_after", "use_archive"):
+                if k in sm:
+                    s["smart"][k] = bool(sm[k])
+            ai = sm.get("ai")
+            if isinstance(ai, dict):
+                for k in ("enabled", "send_entries"):
+                    if k in ai:
+                        s["smart"]["ai"][k] = bool(ai[k])
+                for k in ("model", "base_url", "key"):
+                    if isinstance(ai.get(k), str) and (ai[k].strip() or k == "key"):
+                        s["smart"]["ai"][k] = ai[k].strip()
     except Exception:
         pass
     return s
@@ -578,6 +593,844 @@ def category_for(name, cats):
             if ext in info["exts"]:
                 return c
     return "Geral" if "Geral" in cats else next(iter(cats))
+
+
+# ====================================================================================
+#  Classificação inteligente de downloads
+#  1) Regras locais (nome do arquivo, site e CONTEÚDO do compactado): offline e grátis.
+#  2) Opcional: IA (API da Anthropic, com a chave do próprio usuário) só para os casos duvidosos.
+#     Só vão para a IA o nome do arquivo e o domínio do site (e, se o usuário permitir, os nomes
+#     de dentro do compactado). O conteúdo dos arquivos nunca é enviado.
+# ====================================================================================
+SMART_APPLY = 0.6   # confiança mínima para o Raio escolher a categoria sozinho
+SMART_DEFAULT = {"enabled": True, "auto_create": True, "move_after": True, "use_archive": True,
+                 "ai": {"enabled": False, "send_entries": False, "model": "claude-haiku-5-5",
+                        "base_url": "https://api.anthropic.com", "key": ""}}
+LIST_MAX = 4000     # nomes lidos de dentro de um compactado (o suficiente para classificar)
+
+ARCHIVE_EXTS = frozenset("zip rar 7z tar gz tgz bz2 xz txz zst iso img cab".split())
+EXT_VIDEO = frozenset("mp4 mkv avi mov wmv flv webm m4v mpg mpeg ts m2ts 3gp".split())
+EXT_AUDIO = frozenset("mp3 flac wav aac ogg m4a wma ape opus alac aiff".split())
+EXT_IMAGE = frozenset("jpg jpeg png webp bmp gif tif tiff heic".split())
+EXT_DOC = frozenset("pdf doc docx xls xlsx ppt pptx txt rtf odt ods odp csv".split())
+EXT_BOOK = frozenset("epub mobi azw azw3 djvu fb2".split())
+EXT_COMIC = frozenset(("cbz", "cbr", "cb7"))
+EXT_DESIGN = frozenset("psd psb ai eps indd sketch fig xd afdesign afphoto abr atn pat lut cube".split())
+EXT_3D = frozenset(("blend", "fbx", "c4d"))
+EXT_FONT = frozenset("ttf otf woff woff2".split())
+EXT_ROM = frozenset("nes sfc smc gba gbc nds 3ds nsp xci n64 z64 sms smd pce".split())
+# arquivos cujo tipo já é claro pela extensão: a classificação por nome não mexe neles
+PLAIN_EXTS = (EXT_VIDEO | EXT_AUDIO | EXT_IMAGE | EXT_DOC | EXT_BOOK
+              | frozenset("exe msi apk dmg deb rpm bat msu".split()))
+
+L_GAME, L_PROG, L_COURSE, L_SERIES, L_MOVIE = "Jogos", "Programas", "Cursos", "Séries", "Filmes"
+L_MUSIC, L_COMIC, L_PHOTO, L_DESIGN = "Música", "HQs e Mangás", "Fotos", "Design"
+L_BOOK, L_DOC, L_SYSTEM = "Livros", "Documentos", "Sistemas"
+SMART_LABELS = (L_GAME, L_PROG, L_COURSE, L_SERIES, L_MOVIE, L_MUSIC, L_COMIC, L_PHOTO, L_DESIGN,
+                L_BOOK, L_DOC, L_SYSTEM)
+# nomes que o usuário pode já ter dado às categorias (para reaproveitar em vez de criar outra)
+SMART_SYN = {
+    L_GAME: "jogo jogos game games gaming", L_PROG: "programa programas software softwares app apps aplicativo aplicativos",
+    L_COURSE: "curso cursos course courses aula aulas treinamento treinamentos",
+    L_SERIES: "serie series seriado seriados tv", L_MOVIE: "filme filmes movie movies cinema",
+    L_MUSIC: "musica musicas music audio audios", L_COMIC: "hq hqs manga mangas quadrinho quadrinhos comic comics",
+    L_PHOTO: "foto fotos imagem imagens image images picture pictures photo photos",
+    L_DESIGN: "design arte artes grafico graficos", L_BOOK: "livro livros ebook ebooks book books",
+    L_DOC: "documento documentos document documents", L_SYSTEM: "sistema sistemas os iso isos",
+}
+GENERIC_LABELS = frozenset("compactados compactado arquivo arquivos outros outro geral general unknown "
+                           "desconhecido download downloads misc diversos".split())
+
+# sites que já dizem o que é o arquivo (sufixo do domínio -> rótulo, confiança)
+HOST_HINTS = (
+    ("fitgirl-repacks.site", L_GAME, 0.9), ("dodi-repacks.site", L_GAME, 0.9), ("steamrip.com", L_GAME, 0.85),
+    ("gog.com", L_GAME, 0.75), ("igg-games.com", L_GAME, 0.85), ("ankergames.net", L_GAME, 0.85),
+    ("softonic.com", L_PROG, 0.6), ("filehippo.com", L_PROG, 0.7), ("majorgeeks.com", L_PROG, 0.7),
+    ("download.it", L_PROG, 0.6), ("uptodown.com", L_PROG, 0.6), ("portableapps.com", L_PROG, 0.8),
+    ("mangadex.org", L_COMIC, 0.8),
+)
+
+# palavras do nome do arquivo -> (rótulo, confiança de cada grupo)
+TOK_GROUPS = (
+    (L_GAME, 0.9, "fitgirl dodi elamigos steamrip"),
+    (L_GAME, 0.8, "codex skidrow plaza tenoke empress gog"),
+    (L_GAME, 0.7, "repack jogo jogos game games ps2 ps3 ps4 psp psx xbox gamecube wii wiiu dreamcast "
+                  "saturn snes nes gba nds roms rom minecraft mods modpack shaders"),
+    (L_PROG, 0.65, "setup installer instalador portable keygen activator ativador"),
+    (L_PROG, 0.45, "crack patch"),          # ambíguos: existem em jogos e em programas
+    (L_PROG, 0.6, "software programa photoshop illustrator premiere autocad office winrar vlc "
+                  "obs nero idm antivirus driver drivers"),
+    (L_PROG, 0.4, "x64 x86 win64 win32"),
+    (L_COURSE, 0.8, "curso cursos course aula aulas treinamento bootcamp masterclass udemy alura hotmart "
+                    "domestika coursera platzi workshop mentoria formacao tutorial tutoriais"),
+    (L_SERIES, 0.7, "temporada temporadas season seasons"),
+    (L_MOVIE, 0.5, "bluray bdrip brrip webrip dvdrip hdrip hdtv remux 1080p 720p 2160p 4k x264 x265 hevc "
+                   "dublado legendado yify yts rarbg"),
+    (L_MUSIC, 0.65, "discografia discography album ost soundtrack flac 320kbps coletanea"),
+    (L_COMIC, 0.8, "manga mangas hq hqs quadrinhos comic comics webtoon tankobon scanlation"),
+    (L_PHOTO, 0.7, "foto fotos photos photo wallpaper wallpapers"),
+    (L_DESIGN, 0.75, "mockup mockups template templates font fonts fonte fontes vector vetor vetores "
+                     "brush brushes preset presets lightroom luts icons icones logo logos textures"),
+    (L_BOOK, 0.75, "livro livros ebook ebooks apostila apostilas book books"),
+    (L_DOC, 0.6, "documentos planilha planilhas contrato curriculo relatorio apresentacao slides"),
+)
+OS_TOKENS = frozenset("windows win10 win11 win7 ubuntu debian fedora linux kali mint manjaro server".split())
+
+_EP_RE = re.compile(r"s\d{1,2}[ ._-]?e\d{1,3}|\b\d{1,2}x\d{2,3}\b")
+_CAM_RE = re.compile(r"(^|[\\/ _-])(img|dsc|dscn|pxl|mvimg|p)[_-]?\d{4,}|\b(19|20)\d{6}[_-]\d{6}\b|whatsapp image")
+_NUMPAGE_RE = re.compile(r"^(page|pagina|p)?[ _-]?\d{2,4}\.(jpg|jpeg|png|webp)$")
+_COURSE_DIR_RE = re.compile(r"(^|/)(modulo|module|aula|lesson|capitulo|chapter|section|secao|semana|week|"
+                            r"unidade|unit)[ _.-]*\d*(/|$)")
+_COMIC_DIR_RE = re.compile(r"(^|/)(capitulo|chapter|cap|ch|vol|volume)[ _.-]*\d+")
+_FG_RE = re.compile(r"^(fg-\d+|fg-selective|fg-optional)[\w. -]*\.bin$")
+
+
+def _norm(s):
+    s = unicodedata.normalize("NFKD", s or "")
+    return "".join(c for c in s if not unicodedata.combining(c)).lower()
+
+
+def _tokens(s):
+    return [t for t in re.split(r"[^a-z0-9]+", _norm(s)) if t]
+
+
+def clean_label(label):
+    """Nome de categoria seguro e curto; vazio se for genérico demais para virar categoria."""
+    label = re.sub(r'[<>:"/\\|?*\x00-\x1f]', " ", str(label or ""))
+    label = re.sub(r"\s+", " ", label).strip(" .")[:30].strip()
+    if not label or _norm(label) in GENERIC_LABELS:
+        return ""
+    return label[0].upper() + label[1:]
+
+
+def smart_category_name(label, cats):
+    """Categoria que o usuário já tem e que corresponde ao rótulo (ignora acento, maiúscula e plural).
+    Retorna "" se não houver nenhuma. Nunca devolve a categoria dos compactados."""
+    want = _norm(label).strip()
+    if not want:
+        return ""
+    syn = set(SMART_SYN.get(label, "").split())
+    for name in cats:
+        n = _norm(name).strip()
+        if n in ("compactados", "geral"):
+            continue
+        if n == want or n.rstrip("s") == want.rstrip("s") or n in syn:
+            return name
+    return ""
+
+
+# ---------------------------------------------------------------------------
+#  Leitura dos nomes de dentro de compactados (só os cabeçalhos; sem extrair nada)
+# ---------------------------------------------------------------------------
+def _clean_names(names):
+    out = []
+    for n in names:
+        n = str(n).replace("\\", "/")
+        while n.startswith("./") or n.startswith("/"):
+            n = n[2:] if n.startswith("./") else n[1:]
+        if n and n != ".":
+            out.append(n)
+    return out
+
+
+def _list_zip(path):
+    with zipfile.ZipFile(path) as z:
+        return z.namelist()[:LIST_MAX]
+
+
+def _list_tar(path):
+    names, t0 = [], time.monotonic()
+    with tarfile.open(path, "r:*") as tf:
+        for m in tf:
+            names.append(m.name + ("/" if m.isdir() else ""))
+            # .tar.gz/.xz precisam ser descompactados para chegar aos nomes: limita o tempo gasto
+            if len(names) >= LIST_MAX or time.monotonic() - t0 > 8:
+                break
+    return names
+
+
+def _vint(b, p):
+    v = s = 0
+    while True:
+        x = b[p]
+        p += 1
+        v |= (x & 0x7F) << s
+        if x < 0x80:
+            return v, p
+        s += 7
+        if s > 63:
+            raise ValueError("vint")
+
+
+def _list_rar5(f):
+    pos, names = 8, []
+    while len(names) < LIST_MAX:
+        f.seek(pos)
+        buf = f.read(32)
+        if len(buf) < 8:
+            break
+        hsize, q = _vint(buf, 4)                  # CRC32 (4 bytes) + tamanho do cabeçalho
+        if hsize < 2 or hsize > (1 << 20):
+            raise ValueError("cabeçalho RAR5")
+        f.seek(pos + q)
+        h = f.read(hsize)
+        if len(h) < hsize:
+            break
+        t, p = _vint(h, 0)
+        fl, p = _vint(h, p)
+        if fl & 1:
+            _, p = _vint(h, p)                    # área extra
+        dsz = 0
+        if fl & 2:
+            dsz, p = _vint(h, p)                  # área de dados (o conteúdo compactado)
+        if t == 4:
+            return None                           # cabeçalhos cifrados (-hp): nomes inacessíveis
+        if t == 5:
+            break
+        if t == 2:                                # arquivo (3 = serviço: comentário etc.)
+            ff, p = _vint(h, p)
+            _, p = _vint(h, p)
+            _, p = _vint(h, p)
+            if ff & 2:
+                p += 4
+            if ff & 4:
+                p += 4
+            _, p = _vint(h, p)
+            _, p = _vint(h, p)
+            nl, p = _vint(h, p)
+            nm = h[p:p + nl].decode("utf-8", "replace")
+            names.append(nm + "/" if ff & 1 else nm)
+        pos += q + hsize + dsz
+    return names
+
+
+def _rar3_name(raw, unicode_flag):
+    """Nome de um arquivo RAR 2.x/3.x/4.x (em RAR4 o nome Unicode vem codificado depois de um byte nulo)."""
+    if not unicode_flag or b"\0" not in raw:
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return raw.decode("cp850", "replace")
+    std, enc = raw.split(b"\0", 1)
+    try:
+        high, ep, dp, flags, bits, out = enc[0], 1, 0, 0, 0, []
+        while ep < len(enc):
+            if bits == 0:
+                flags, ep, bits = enc[ep], ep + 1, 8
+            bits -= 2
+            t = (flags >> bits) & 3
+            if t == 0:
+                out.append(chr(enc[ep]))
+                ep, dp = ep + 1, dp + 1
+            elif t == 1:
+                out.append(chr(enc[ep] + (high << 8)))
+                ep, dp = ep + 1, dp + 1
+            elif t == 2:
+                out.append(chr(enc[ep] + (enc[ep + 1] << 8)))
+                ep, dp = ep + 2, dp + 1
+            else:
+                n = enc[ep]
+                ep += 1
+                if n & 0x80:
+                    corr = enc[ep]
+                    ep += 1
+                    for _ in range((n & 0x7F) + 2):
+                        out.append(chr(((std[dp] + corr) & 0xFF) + (high << 8)))
+                        dp += 1
+                else:
+                    for _ in range(n + 2):
+                        out.append(chr(std[dp]))
+                        dp += 1
+        return "".join(out)
+    except (IndexError, ValueError):
+        return std.decode("cp850", "replace")
+
+
+def _list_rar4(f):
+    pos, names = 7, []
+    while len(names) < LIST_MAX:
+        f.seek(pos)
+        h = f.read(7)
+        if len(h) < 7:
+            break
+        _crc, t, fl, hsize = struct.unpack("<HBHH", h)
+        if hsize < 7:
+            break
+        if t == 0x73:                             # cabeçalho principal
+            if fl & 0x0080:
+                return None                       # cabeçalhos cifrados
+            pos += hsize
+            continue
+        if t == 0x7B:                             # fim do arquivo
+            break
+        if t == 0x74:                             # arquivo
+            f.seek(pos)
+            hh = f.read(hsize)
+            if len(hh) < 32:
+                break
+            pack, _unp, _os, _crc2, _tm, _ver, _m, nl, _at = struct.unpack("<IIBIIBBHI", hh[7:32])
+            p = 32
+            if fl & 0x100:                        # arquivos com mais de 4 GB
+                hi_pack = struct.unpack("<I", hh[p:p + 4])[0]
+                pack |= hi_pack << 32
+                p += 8
+            nm = _rar3_name(hh[p:p + nl], bool(fl & 0x200)).replace("\\", "/")
+            names.append(nm + "/" if (fl & 0xE0) == 0xE0 else nm)
+            pos += hsize + pack
+            continue
+        add = 0
+        if fl & 0x8000:
+            f.seek(pos + 7)
+            add = struct.unpack("<I", f.read(4))[0]
+        pos += hsize + add
+    return names
+
+
+# --- 7z ---
+def _7z_num(b, p):
+    first = b[p]
+    p += 1
+    mask, val = 0x80, 0
+    for i in range(8):
+        if not first & mask:
+            return val | ((first & (mask - 1)) << (8 * i)), p
+        val |= b[p] << (8 * i)
+        p += 1
+        mask >>= 1
+    return val, p
+
+
+def _7z_bits(b, p, n):
+    return [bool(b[p + i // 8] & (0x80 >> (i % 8))) for i in range(n)]
+
+
+def _7z_digests(b, p, n):
+    all_def = b[p]
+    p += 1
+    if all_def:
+        defined = [True] * n
+    else:
+        defined = _7z_bits(b, p, n)
+        p += (n + 7) // 8
+    return defined, p + 4 * sum(defined)
+
+
+def _7z_folder(b, p):
+    ncod, p = _7z_num(b, p)
+    coders, tin, tout = [], 0, 0
+    for _ in range(ncod):
+        fl = b[p]
+        p += 1
+        cid = bytes(b[p:p + (fl & 0x0F)])
+        p += fl & 0x0F
+        if fl & 0x10:
+            ni, p = _7z_num(b, p)
+            no, p = _7z_num(b, p)
+        else:
+            ni = no = 1
+        props = b""
+        if fl & 0x20:
+            sz, p = _7z_num(b, p)
+            props = bytes(b[p:p + sz])
+            p += sz
+        coders.append((cid, props))
+        tin, tout = tin + ni, tout + no
+    nbind = tout - 1
+    for _ in range(nbind):
+        _, p = _7z_num(b, p)
+        _, p = _7z_num(b, p)
+    if tin - nbind > 1:
+        for _ in range(tin - nbind):
+            _, p = _7z_num(b, p)
+    return {"coders": coders, "n_out": tout}, p
+
+
+def _7z_streams(b, p):
+    """Lê um StreamsInfo (a partir do byte seguinte ao seu identificador). Retorna (info, posição)."""
+    info = {"pack_pos": 0, "pack_sizes": [], "folders": []}
+    fcrc = []
+    while True:
+        t = b[p]
+        p += 1
+        if t == 0x00:
+            return info, p
+        if t == 0x06:                             # PackInfo
+            info["pack_pos"], p = _7z_num(b, p)
+            n, p = _7z_num(b, p)
+            while True:
+                tt = b[p]
+                p += 1
+                if tt == 0:
+                    break
+                if tt == 0x09:
+                    for _ in range(n):
+                        sz, p = _7z_num(b, p)
+                        info["pack_sizes"].append(sz)
+                elif tt == 0x0A:
+                    _, p = _7z_digests(b, p, n)
+                else:
+                    raise ValueError("PackInfo")
+        elif t == 0x07:                           # UnpackInfo (pastas e codificadores)
+            if b[p] != 0x0B:
+                raise ValueError("UnpackInfo")
+            nf, p = _7z_num(b, p + 1)
+            if b[p] != 0:
+                raise ValueError("externo")
+            p += 1
+            for _ in range(nf):
+                fo, p = _7z_folder(b, p)
+                info["folders"].append(fo)
+            if b[p] != 0x0C:
+                raise ValueError("UnpackInfo")
+            p += 1
+            for fo in info["folders"]:
+                fo["unpack"] = []
+                for _ in range(fo["n_out"]):
+                    sz, p = _7z_num(b, p)
+                    fo["unpack"].append(sz)
+            fcrc = [False] * nf
+            while True:
+                tt = b[p]
+                p += 1
+                if tt == 0:
+                    break
+                if tt == 0x0A:
+                    fcrc, p = _7z_digests(b, p, nf)
+                else:
+                    raise ValueError("UnpackInfo")
+        elif t == 0x08:                           # SubStreamsInfo
+            nums = [1] * len(info["folders"])
+            tt = b[p]
+            p += 1
+            if tt == 0x0D:
+                nums = []
+                for _ in info["folders"]:
+                    k, p = _7z_num(b, p)
+                    nums.append(k)
+                tt = b[p]
+                p += 1
+            if tt == 0x09:
+                for k in nums:
+                    for _ in range(max(k - 1, 0)):
+                        _, p = _7z_num(b, p)
+                tt = b[p]
+                p += 1
+            if tt == 0x0A:
+                cnt = sum(k for i, k in enumerate(nums) if not (k == 1 and i < len(fcrc) and fcrc[i]))
+                _, p = _7z_digests(b, p, cnt)
+                tt = b[p]
+                p += 1
+            if tt != 0:
+                raise ValueError("SubStreamsInfo")
+        else:
+            raise ValueError("StreamsInfo")
+
+
+def _7z_decode_header(f, info):
+    fo = info["folders"][0]
+    if len(fo["coders"]) != 1 or not info["pack_sizes"]:
+        raise ValueError("cabeçalho codificado")
+    cid, props = fo["coders"][0]
+    size = fo["unpack"][0]
+    if size > (64 << 20):
+        raise ValueError("cabeçalho grande demais")
+    f.seek(32 + info["pack_pos"])
+    raw = f.read(info["pack_sizes"][0])
+    if cid == b"\x00":
+        return raw[:size]
+    if cid == b"\x03\x01\x01" and len(props) >= 5:      # LZMA
+        d = props[0]
+        filt = {"id": lzma.FILTER_LZMA1, "lc": d % 9, "lp": (d // 9) % 5, "pb": d // 45,
+                "dict_size": max(struct.unpack("<I", props[1:5])[0], 4096)}
+    elif cid == b"\x21" and props:                      # LZMA2
+        p0 = props[0]
+        filt = {"id": lzma.FILTER_LZMA2, "dict_size": 0xFFFFFFFF if p0 >= 40 else (2 | (p0 & 1)) << (p0 // 2 + 11)}
+    else:
+        raise ValueError("cabeçalho cifrado ou com codificador desconhecido")   # ex.: AES (-mhe=on)
+    return lzma.LZMADecompressor(lzma.FORMAT_RAW, filters=[filt]).decompress(raw, max_length=size)
+
+
+def _7z_filesinfo(b, p):
+    nfiles, p = _7z_num(b, p)
+    names, empty_stream, empty_file = [], None, None
+    while True:
+        t = b[p]
+        p += 1
+        if t == 0:
+            break
+        sz, p = _7z_num(b, p)
+        data = b[p:p + sz]
+        p += sz
+        if t == 0x11:                                   # nomes (UTF-16, terminados em nulo)
+            if data[0] != 0:
+                raise ValueError("nomes externos")
+            names = data[1:].decode("utf-16-le", "replace").split("\0")[:nfiles]
+        elif t == 0x0E:
+            empty_stream = _7z_bits(data, 0, nfiles)
+        elif t == 0x0F and empty_stream:
+            empty_file = _7z_bits(data, 0, sum(empty_stream))
+    out, k = [], 0
+    for i, nm in enumerate(names):
+        is_dir = False
+        if empty_stream and i < len(empty_stream) and empty_stream[i]:
+            is_dir = not (empty_file and k < len(empty_file) and empty_file[k])
+            k += 1
+        out.append(nm + "/" if is_dir else nm)
+    return out
+
+
+def _list_7z(f):
+    f.seek(12)
+    nho, nhs, _crc = struct.unpack("<QQI", f.read(20))
+    if nhs == 0:
+        return []
+    if nhs > (64 << 20):
+        return None
+    f.seek(32 + nho)
+    hdr = f.read(nhs)
+    if len(hdr) != nhs:
+        return None
+    for _ in range(4):                                  # o cabeçalho pode vir comprimido (e até aninhado)
+        if hdr[0] == 0x01:
+            p = 1
+            while p < len(hdr):
+                t = hdr[p]
+                p += 1
+                if t == 0:
+                    break
+                if t == 0x02:                           # propriedades do arquivo: pula
+                    while hdr[p] != 0:
+                        sz, p = _7z_num(hdr, p + 1)
+                        p += sz
+                    p += 1
+                elif t in (0x03, 0x04):
+                    _, p = _7z_streams(hdr, p)
+                elif t == 0x05:
+                    return _7z_filesinfo(hdr, p)
+                else:
+                    raise ValueError("cabeçalho 7z")
+            return []
+        if hdr[0] != 0x17:
+            return None
+        info, _p = _7z_streams(hdr, 1)
+        hdr = _7z_decode_header(f, info)
+    return None
+
+
+# --- ISO 9660 (com Joliet, quando houver) ---
+def _list_iso(f):
+    sec, pvd, joliet = 2048, None, None
+    for i in range(16, 32):
+        f.seek(i * sec)
+        vd = f.read(sec)
+        if len(vd) < 190 or vd[1:6] != b"CD001" or vd[0] == 255:
+            break
+        if vd[0] == 1 and pvd is None:
+            pvd = vd
+        elif vd[0] == 2 and vd[88:91] in (b"%/@", b"%/C", b"%/E"):
+            joliet = vd
+    vd = joliet or pvd
+    if not vd:
+        return None
+    ucs, root = vd is joliet, vd[156:190]
+    stack = [(struct.unpack("<I", root[2:6])[0], struct.unpack("<I", root[10:14])[0], "")]
+    seen, names = set(), []
+    while stack and len(names) < LIST_MAX:
+        lba, size, prefix = stack.pop()
+        if lba in seen or size <= 0 or size > (16 << 20):
+            continue
+        seen.add(lba)
+        f.seek(lba * sec)
+        data = f.read(size)
+        p = 0
+        while p < len(data):
+            n = data[p]
+            if n == 0:                                   # preenchimento até o fim do setor
+                p = (p // sec + 1) * sec
+                continue
+            rec, p = data[p:p + n], p + n
+            if len(rec) < 34:
+                break
+            raw = rec[33:33 + rec[32]]
+            if raw in (b"\x00", b"\x01"):                # "." e ".."
+                continue
+            nm = (raw.decode("utf-16-be", "replace") if ucs else raw.decode("latin-1")).split(";")[0]
+            if rec[25] & 2:
+                names.append(prefix + nm + "/")
+                if prefix.count("/") < 6:
+                    stack.append((struct.unpack("<I", rec[2:6])[0], struct.unpack("<I", rec[10:14])[0],
+                                  prefix + nm + "/"))
+            else:
+                names.append(prefix + nm)
+    return names
+
+
+def list_archive(path):
+    """Nomes de dentro de um compactado (ZIP, RAR, 7z, TAR, ISO). Pastas terminam em "/".
+    Retorna None se não der para ler (corrompido, com nomes cifrados, formato desconhecido).
+    Nunca levanta exceção: quem chama só decide se tem ou não essa informação."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(16)
+            names = None
+            if head[:4] in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"):
+                names = _list_zip(path)
+            elif head[:7] == b"Rar!\x1a\x07\x00":
+                names = _list_rar4(f)
+            elif head[:8] == b"Rar!\x1a\x07\x01\x00":
+                names = _list_rar5(f)
+            elif head[:6] == b"7z\xbc\xaf\x27\x1c":
+                names = _list_7z(f)
+            elif head[:2] == b"\x1f\x8b" or head[:6] == b"\xfd7zXZ\x00" or head[:3] == b"BZh":
+                names = _list_tar(path)
+            else:
+                f.seek(257)
+                if f.read(5) == b"ustar":
+                    names = _list_tar(path)
+                else:
+                    f.seek(0x8001)
+                    if f.read(5) == b"CD001":
+                        names = _list_iso(f)
+        names = _clean_names(names or [])
+        return names[:LIST_MAX] or None
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------------
+#  Regras de classificação
+# ---------------------------------------------------------------------------
+def smart_classify(name, url="", entries=None):
+    """Palpite local sobre o que o arquivo é. Retorna {"label", "conf", "reason"}; label "" = sem opinião.
+    Usa o nome, o site e (se houver) a lista de nomes de dentro do compactado."""
+    cues = {}
+
+    def cue(label, conf, why):
+        cues.setdefault(label, []).append((conf, why))
+
+    low = _norm(name or "")
+    ext = os.path.splitext(low)[1].lstrip(".")
+    if ext in EXT_COMIC:
+        return {"label": L_COMIC, "conf": 0.95, "reason": f"arquivo .{ext}"}
+    if ext in EXT_ROM:
+        return {"label": L_GAME, "conf": 0.9, "reason": f"ROM de jogo (.{ext})"}
+    if ext in PLAIN_EXTS:       # o tipo já está claro pela extensão: fica com a regra das categorias
+        return {"label": "", "conf": 0.0, "reason": ""}
+    is_iso = ext in ("iso", "img")
+    base = re.sub(r"\.(tar\.)?[a-z0-9]{1,5}$", "", low)
+    toks = set(_tokens(base))
+
+    # --- palavras do nome ---
+    for label, conf, words in TOK_GROUPS:
+        hit = sorted(toks & set(words.split()))
+        if hit:
+            cue(label, min(0.9, conf + 0.05 * (len(hit) - 1)), "nome: " + ", ".join(hit[:3]))
+    if is_iso and toks & OS_TOKENS:
+        cue(L_SYSTEM, 0.85, "nome do sistema operacional")
+    if _EP_RE.search(base) or re.search(r"\bs\d{1,2}\b", base):
+        cue(L_SERIES, 0.75, "nome com temporada/episódio")
+
+    # --- site de origem ---
+    host = (urllib.parse.urlparse(url or "").hostname or "").lower()
+    for dom, label, conf in HOST_HINTS:
+        if host == dom or host.endswith("." + dom):
+            cue(label, conf, "site " + dom)
+
+    # --- conteúdo do compactado ---
+    if entries:
+        files = [e for e in entries if not e.endswith("/")]
+        elow = [_norm(e) for e in files]
+        base_names = [posixpath.basename(e) for e in elow]
+        exts = {}
+        for b in base_names:
+            x = posixpath.splitext(b)[1].lstrip(".")
+            exts[x] = exts.get(x, 0) + 1
+
+        def n_of(group):
+            return sum(c for x, c in exts.items() if x in group)
+
+        n_vid, n_aud, n_img = n_of(EXT_VIDEO), n_of(EXT_AUDIO), n_of(EXT_IMAGE)
+        n_doc, n_book = n_of(EXT_DOC), n_of(EXT_BOOK)
+        dirs = {posixpath.dirname(e) for e in elow if "/" in e}
+        total = max(len(files), 1)
+
+        # jogos
+        for b, why in (("unityplayer.dll", "Unity"), ("steam_api64.dll", "Steam"), ("steam_api.dll", "Steam"),
+                       ("rpg_rt.exe", "RPG Maker"), ("data.win", "GameMaker")):
+            if b in base_names:
+                cue(L_GAME, 0.9, f"{why} ({b})")
+        if any("_data/managed/" in e for e in elow):
+            cue(L_GAME, 0.9, "pasta de jogo Unity")
+        if any("/binaries/win64/" in e or "unrealengine" in e or e.endswith(".uasset") for e in elow):
+            cue(L_GAME, 0.85, "Unreal Engine")
+        if any(b.startswith("goggame-") for b in base_names):
+            cue(L_GAME, 0.9, "instalador GOG")
+        if any(_FG_RE.match(b) for b in base_names):
+            cue(L_GAME, 0.95, "repack de jogo (partes fg-*.bin)")
+        elif any(b.startswith("setup-") and b.endswith(".bin") for b in base_names):
+            cue(L_GAME, 0.8, "instalador de jogo em partes (.bin)")
+        if any("renpy/" in e for e in elow):
+            cue(L_GAME, 0.9, "Ren'Py")
+        if n_of(EXT_ROM):
+            cue(L_GAME, 0.9, "ROMs de jogo")
+        if n_of(("pak", "vpk", "bsa", "wad", "xp3", "pck")) >= 2:
+            cue(L_GAME, 0.6, "arquivos de dados de jogo (.pak/.vpk...)")
+        if any(e.startswith("_redist/") or "/_redist/" in e or "directx" in e for e in elow):
+            cue(L_GAME, 0.5, "pacotes redistribuíveis (DirectX)")
+
+        # programas
+        exes = [b for b in base_names if b.endswith((".exe", ".msi"))]
+        if any(re.match(r"(setup|install|installer)[\w .-]*\.(exe|msi)$", b) for b in base_names):
+            cue(L_PROG, 0.7, "instalador (setup.exe)")
+        if n_of(("msi",)):
+            cue(L_PROG, 0.8, "pacote .msi")
+        if any(re.search(r"(crack|keygen|patch|activator|ativador)", e) for e in elow):
+            cue(L_PROG, 0.6, "crack/keygen/patch")
+        if "portable" in " ".join(elow):
+            cue(L_PROG, 0.7, "versão portátil")
+        if n_of(("apk",)):
+            cue(L_PROG, 0.6, "aplicativo Android (.apk)")
+        if exes and len(files) <= 8 and not cues.get(L_GAME):
+            cue(L_PROG, 0.5, "poucos arquivos, com executável")
+
+        # cursos, séries, filmes
+        n_ep = sum(1 for b in base_names if _EP_RE.search(b) and posixpath.splitext(b)[1].lstrip(".") in EXT_VIDEO)
+        if n_ep >= 2:
+            cue(L_SERIES, 0.9, f"{n_ep} episódios (SxxExx)")
+        elif n_ep == 1:
+            cue(L_SERIES, 0.8, "episódio (SxxExx)")
+        if n_vid >= 2 and any(_COURSE_DIR_RE.search(d + "/") for d in dirs):
+            cue(L_COURSE, 0.8, "vídeos em pastas de módulo/aula")
+        if n_vid >= 3 and not n_ep:
+            cue(L_COURSE, 0.45, f"{n_vid} vídeos")
+            if sum(1 for b in base_names if re.match(r"^\d{1,3}[ ._-]", b)) >= 3:
+                cue(L_COURSE, 0.5, "vídeos numerados")
+        if 1 <= n_vid <= 2 and not n_ep and n_vid >= len(files) - n_of(("srt", "ass", "sub", "nfo", "txt", "jpg", "png")):
+            cue(L_MOVIE, 0.55, "um vídeo (e legendas)")
+
+        # música
+        if n_aud >= 8:
+            cue(L_MUSIC, 0.8, f"{n_aud} faixas de áudio")
+        elif n_aud >= 3:
+            cue(L_MUSIC, 0.65, f"{n_aud} faixas de áudio")
+        if n_aud >= 2 and n_of(("cue", "log", "m3u")):
+            cue(L_MUSIC, 0.2, "cue/log do álbum")
+
+        # imagens: HQ/mangá x fotos
+        if n_img >= 3:
+            cam = sum(1 for e in elow if _CAM_RE.search(e))
+            if cam >= 3:
+                cue(L_PHOTO, 0.85, "nomes de câmera (IMG_0001...)")
+            if n_img >= 8 and sum(1 for b in base_names if _NUMPAGE_RE.match(b)) >= 8:
+                cue(L_COMIC, 0.7, "páginas numeradas")
+            if n_img >= 5 and any(_COMIC_DIR_RE.search(d + "/") for d in dirs):
+                cue(L_COMIC, 0.85, "pastas de capítulo")
+            if n_img >= len(files) * 0.8:
+                cue(L_PHOTO, 0.45, f"{n_img} imagens")
+                cue(L_COMIC, 0.4, f"{n_img} imagens")
+        if any(re.search(r"(ferias|viagem|casamento|aniversario|fotos|photos)", d) for d in dirs) and n_img >= 3:
+            cue(L_PHOTO, 0.7, "pasta de fotos")
+
+        # design / 3D / fontes
+        d_cnt = n_of(EXT_DESIGN)
+        if d_cnt:
+            cue(L_DESIGN, 0.85, "arquivos de design (.psd/.ai/...)")
+        if n_of(EXT_3D):
+            cue(L_DESIGN, 0.75, "modelos 3D")
+        if n_of(EXT_FONT):
+            cue(L_DESIGN, 0.7, "fontes")
+
+        # livros e documentos
+        if n_book:
+            cue(L_BOOK, 0.85, "e-books (.epub/.mobi...)")
+        if n_doc + n_book >= total * 0.8 and n_doc:
+            cue(L_DOC, 0.7, "só documentos")
+
+        # sistemas
+        if any(e.startswith("sources/install.") or e.endswith("/install.wim") or e.startswith("boot/boot.sdi")
+               or e == "bootmgr" or e.startswith(("isolinux/", "casper/", "syslinux/")) for e in elow):
+            cue(L_SYSTEM, 0.9, "arquivos de instalação de sistema")
+
+    # --- combina as pistas (ou-ruidoso) e desconta o empate ---
+    scored = []
+    for label, lst in cues.items():
+        p = 1.0
+        for c, _ in lst:
+            p *= 1 - c
+        scored.append((1 - p, label, max(lst)[1]))
+    if not scored:
+        return {"label": "", "conf": 0.0, "reason": ""}
+    scored.sort(reverse=True)
+    conf, label, why = scored[0]
+    if len(scored) > 1 and scored[1][0] >= conf - 0.15:
+        conf -= 0.25                              # duas respostas parecidas: não dá para ter certeza
+    return {"label": label, "conf": round(max(0.0, min(0.97, conf)), 2), "reason": why}
+
+
+# ---------------------------------------------------------------------------
+#  IA opcional (API da Anthropic, com a chave do usuário)
+# ---------------------------------------------------------------------------
+class AiError(Exception):
+    def __init__(self, msg, fatal=False):
+        super().__init__(msg)
+        self.fatal = fatal       # True = não adianta tentar de novo (chave/modelo/saldo); avisa o usuário uma vez
+
+
+AI_SYSTEM = ("Você classifica arquivos baixados da internet em categorias de pasta. Responda SOMENTE com um objeto "
+             'JSON, sem texto em volta: {"label": "...", "confidence": 0.0, "reason": "..."}. '
+             '"label" é a categoria, em português, com 1 a 3 palavras (exemplos: Jogos, Programas, Cursos, Séries, '
+             "Filmes, Música, HQs e Mangás, Fotos, Design, Livros, Documentos, Sistemas). Se alguma das categorias "
+             'existentes do usuário servir, use exatamente o nome dela. Se não der para saber, responda label "" e '
+             'confidence 0. "reason" tem no máximo 12 palavras.')
+
+
+def ai_classify(ai, name, url, entries, size, cats):
+    """Pergunta à IA qual é a categoria. Envia só o nome do arquivo, o domínio do site e (se permitido)
+    os nomes de dentro do compactado. Retorna {"label", "conf", "reason"} ou levanta AiError."""
+    key = (ai.get("key") or os.environ.get("ANTHROPIC_API_KEY") or "").strip()
+    if not key:
+        raise AiError("A IA está ligada, mas falta a chave da API (Opções > Classificação).", True)
+    base = (ai.get("base_url") or "https://api.anthropic.com").strip().rstrip("/")
+    if not (base.startswith("https://") or re.match(r"http://(localhost|127\.0\.0\.1)(:|/|$)", base)):
+        raise AiError("O endereço da API precisa começar com https://.", True)
+    host = urllib.parse.urlparse(url or "").hostname or ""
+    lines = [f"Arquivo: {name}"]
+    if host:
+        lines.append(f"Site de origem: {host}")
+    if size:
+        lines.append(f"Tamanho: {size / 1048576:.1f} MB")
+    if ai.get("send_entries") and entries:
+        shown = [e[:80] for e in entries[:40]]
+        lines.append("Dentro do compactado:\n" + "\n".join(shown) +
+                     (f"\n(e mais {len(entries) - 40} itens)" if len(entries) > 40 else ""))
+    lines.append("Categorias existentes do usuário: " + ", ".join(cats))
+    body = json.dumps({"model": (ai.get("model") or "claude-haiku-5-5").strip(), "max_tokens": 150,
+                       "system": AI_SYSTEM,
+                       "messages": [{"role": "user", "content": "\n".join(lines)}]}).encode("utf-8")
+    req = urllib.request.Request(base + "/v1/messages", data=body, method="POST", headers={
+        "content-type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01"})
+    try:
+        with urllib.request.urlopen(req, timeout=25) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as ex:
+        try:
+            msg = json.loads(ex.read().decode("utf-8", "replace"))["error"]["message"]
+        except Exception:
+            msg = ex.reason or ""
+        txt = f"A IA respondeu HTTP {ex.code}: {str(msg)[:200]}"
+        raise AiError(txt, ex.code in (400, 401, 403, 404))
+    except Exception as ex:
+        raise AiError(f"Não consegui falar com a IA: {type(ex).__name__}: {str(ex)[:120]}")
+    text = "".join(b.get("text", "") for b in (data.get("content") or []) if isinstance(b, dict))
+    m = re.search(r"\{.*\}", text, re.S)
+    try:
+        j = json.loads(m.group(0))
+        conf = max(0.0, min(1.0, float(j.get("confidence") or 0)))
+    except Exception:
+        raise AiError("A IA devolveu uma resposta que não consegui entender.")
+    label = clean_label(j.get("label"))
+    return {"label": label, "conf": round(conf if label else 0.0, 2),
+            "reason": str(j.get("reason") or "")[:100]}
 
 
 # ---------- janela principal: colunas, ícones e constantes ----------
@@ -904,6 +1757,8 @@ class Download:
         self.part_path = None          # arquivo parcial na pasta temporária (None = ao lado do destino)
         self.last_modified = ""         # cabeçalho Last-Modified do servidor
         self.description = self.category = ""
+        self.auto_cat = False          # a categoria foi escolhida pelo Raio (e não pelo usuário): pode ser refinada depois do download
+        self.smart_done = False        # já passou pela classificação final (olhando dentro do arquivo)
         self.segs = []  # cada segmento: [inicio, fim, posicao_atual]
         self.status, self.error = "Na fila", ""
         self.stop = threading.Event()
@@ -940,7 +1795,7 @@ class Download:
         j = {k: getattr(self, k) for k in
              ("url", "folder", "conns", "name", "path", "size", "resumable", "segs", "status",
               "headers", "probed", "description", "category", "show_msg", "limit_remember",
-              "queued", "added", "last_try", "part_path", "last_modified")}
+              "queued", "added", "last_try", "part_path", "last_modified", "auto_cat", "smart_done")}
         # o limite só é guardado se o usuário marcou "Lembrar configurações de velocidade"
         j["limit_kbps"] = self.limit_kbps if self.limit_remember else 0
         return j
@@ -957,6 +1812,7 @@ class Download:
         o.show_msg = d.get("show_msg") if isinstance(d.get("show_msg"), bool) else None
         o.limit_remember = bool(d.get("limit_remember"))
         o.queued = bool(d.get("queued"))
+        o.auto_cat, o.smart_done = bool(d.get("auto_cat")), bool(d.get("smart_done"))
         o.part_path = d.get("part_path") if isinstance(d.get("part_path"), str) else None
         o.last_modified = d.get("last_modified") if isinstance(d.get("last_modified"), str) else ""
         for k in ("added", "last_try"):
@@ -1944,7 +2800,7 @@ class Bridge(BaseHTTPRequestHandler):
                     why = self._blocked_by_server(url, h, clean(j.get("mime")), clean(j.get("filename")))
                     if why:      # o servidor bloqueia o Raio: 409 = a extensão não cancela e o navegador baixa normalmente
                         return self._send(409, {"ok": False, "ignored": why})
-            INBOX.put({"url": url, "headers": h})
+            INBOX.put({"url": url, "headers": h, "name": clean(j.get("filename"))})
             self._send(200, {"ok": True})
         except Exception:
             self._send(400, {"error": "json"})
@@ -2166,7 +3022,7 @@ class InfoDialog:
     """Janela exibida antes de iniciar um download: URL, categoria, pasta/nome, descrição.
     Botões: Baixar mais tarde / Iniciar download / Cancelar."""
 
-    def __init__(self, app, url, headers):
+    def __init__(self, app, url, headers, hint=""):
         self.app, self.url, self.headers = app, url, headers
         self.cats = app.settings["categories"]  # mesmo dict das configurações
         self.result = {}      # preenchido pela thread de consulta ao servidor
@@ -2174,7 +3030,7 @@ class InfoDialog:
         self.cat_touched = False
 
         self.guess = guess_name(url)
-        cat = category_for(self.guess, self.cats)
+        cat = app.pick_category(hint or self.guess, url)   # nome que o navegador já conhece, ou o da URL
 
         win = self.win = tk.Toplevel(app.root)
         win.title("Informação do arquivo de download")
@@ -2321,7 +3177,7 @@ class InfoDialog:
         if cur == self.guess:
             if (not self.cat_touched and
                     os.path.normpath(folder) == os.path.normpath(self.cats[self.cat_var.get()]["folder"])):
-                cat = category_for(name, self.cats)
+                cat = self.app.pick_category(name, self.url)
                 self.cat_var.set(cat)
                 self.remember.set(bool(self.cats[cat].get("remember")))
                 folder = self.cats[cat]["folder"]
@@ -2400,8 +3256,11 @@ class InfoDialog:
         if not folder:
             folder = self.cats.get(cat, {}).get("folder", DEFAULT_FOLDER)
         path = os.path.join(os.path.abspath(os.path.expanduser(folder)), name)
+        # categoria e pasta que o Raio sugeriu e o usuário não mexeu: o Raio pode refinar depois do download
+        auto = (not self.cat_touched and cat in self.cats and
+                os.path.normpath(os.path.dirname(path)) == os.path.normpath(self.cats[cat]["folder"]))
         ok = self.app.register(self.win, self.url, self.headers, path, cat, self.desc_var.get().strip(),
-                               self.info, self.remember.get(), start)
+                               self.info, self.remember.get(), start, auto=auto)
         if ok:
             self.win.destroy()
         return ok
@@ -4197,6 +5056,7 @@ class OptionsDialog:
         self.build_save(nb)
         self.build_downloads(nb)
         self.build_video(nb)
+        self.build_smart(nb)
         self.build_speed(nb)
 
         bf = ttk.Frame(win)
@@ -4644,6 +5504,94 @@ class OptionsDialog:
         messagebox.showinfo("Raio", "Verificando atualização do yt-dlp... O resultado aparece em instantes.",
                             parent=self.win)
 
+    # ================= aba Classificação =================
+    def build_smart(self, nb):
+        sm = self.app.settings["smart"]
+        ai = sm["ai"]
+        t = ttk.Frame(nb, padding=12)
+        nb.add(t, text="Classificação")
+        self.sm_on, self.sm_create = tk.BooleanVar(value=sm["enabled"]), tk.BooleanVar(value=sm["auto_create"])
+        self.sm_move, self.sm_arch = tk.BooleanVar(value=sm["move_after"]), tk.BooleanVar(value=sm["use_archive"])
+        self.ai_on, self.ai_ent = tk.BooleanVar(value=ai["enabled"]), tk.BooleanVar(value=ai["send_entries"])
+        self.ai_model, self.ai_url = tk.StringVar(value=ai["model"]), tk.StringVar(value=ai["base_url"])
+        self.ai_key, self.ai_status = tk.StringVar(value=ai["key"]), tk.StringVar()
+        self.ai_on0 = ai["enabled"]
+
+        ttk.Checkbutton(t, text="Classificar os downloads automaticamente (entender o que é o arquivo)",
+                        variable=self.sm_on).pack(anchor="w")
+        ttk.Label(t, wraplength=540, justify="left", foreground="#555555",
+                  text="O Raio olha o nome, o site e, em ZIP, RAR, 7z, TAR e ISO, a lista de arquivos de dentro (sem "
+                       "extrair nada) para decidir se é um jogo, programa, curso, série, música, design... Só mexe nos "
+                       "downloads em que você não escolheu a categoria. Funciona sem internet e sem custo."
+                  ).pack(anchor="w", pady=(2, 6))
+        for text, var in (("Criar a categoria quando ainda não existir (ex.: Jogos)", self.sm_create),
+                          ("Mover o arquivo para a pasta da categoria ao concluir o download", self.sm_move),
+                          ("Olhar dentro dos compactados (ZIP, RAR, 7z, TAR, ISO)", self.sm_arch)):
+            ttk.Checkbutton(t, text=text, variable=var).pack(anchor="w", padx=(18, 0))
+
+        lf = ttk.LabelFrame(t, text="IA online (opcional, desligada por padrão)", padding=8)
+        lf.pack(fill="x", pady=(12, 0))
+        ttk.Checkbutton(lf, text="Usar uma IA da Anthropic nos casos em que as regras ficarem em dúvida",
+                        variable=self.ai_on).pack(anchor="w")
+        ttk.Label(lf, wraplength=520, justify="left", foreground="#555555",
+                  text="Você usa a sua própria chave da API (console.anthropic.com); as consultas são cobradas na sua "
+                       "conta, em centavos. Vão para a IA só o nome do arquivo e o domínio do site. O conteúdo dos "
+                       "arquivos nunca é enviado."
+                  ).pack(anchor="w", pady=(2, 4))
+        ttk.Checkbutton(lf, text="Enviar também os nomes dos arquivos de dentro do compactado (até 40)",
+                        variable=self.ai_ent).pack(anchor="w", padx=(18, 0))
+        for text, var, show in (("Chave da API:", self.ai_key, "\u2022"), ("Modelo:", self.ai_model, ""),
+                                ("Endereço da API:", self.ai_url, "")):
+            r = ttk.Frame(lf)
+            r.pack(fill="x", pady=(5, 0))
+            ttk.Label(r, text=text, width=16).pack(side="left")
+            ttk.Entry(r, textvariable=var, show=show).pack(side="left", fill="x", expand=True)
+        r = ttk.Frame(lf)
+        r.pack(fill="x", pady=(8, 0))
+        ttk.Button(r, text="Testar a IA", command=self.test_ai).pack(side="left")
+        ttk.Label(lf, textvariable=self.ai_status, wraplength=520, justify="left").pack(anchor="w", pady=(4, 0))
+        ttk.Label(t, wraplength=540, justify="left", foreground="#555555",
+                  text="Dica: botão direito em um download concluído > Reclassificar, para classificar de novo "
+                       "os arquivos que já estão na lista."
+                  ).pack(anchor="w", pady=(10, 0))
+
+    def ai_form(self):
+        d = SMART_DEFAULT["ai"]
+        return {"enabled": bool(self.ai_on.get()), "send_entries": bool(self.ai_ent.get()),
+                "model": self.ai_model.get().strip() or d["model"],
+                "base_url": self.ai_url.get().strip() or d["base_url"], "key": self.ai_key.get().strip()}
+
+    def test_ai(self):
+        """Pergunta à IA sobre um arquivo de exemplo, para conferir chave, modelo e endereço."""
+        ai = self.ai_form()
+        self.ai_status.set("Testando a IA...")
+        out = {}
+
+        def work():
+            try:
+                r = ai_classify(ai, "Jogo Exemplo Setup (FitGirl Repack).zip", "https://exemplo.com/jogo.zip",
+                                ["Jogo/UnityPlayer.dll", "Jogo/Jogo.exe", "Jogo/steam_api64.dll"], 4 << 30,
+                                ["Compactados", "Geral"])
+                out["ok"] = True
+                out["msg"] = (f"Funcionou. Para um arquivo de teste, a IA respondeu: {r['label'] or '(sem opinião)'} "
+                              f"({int(r['conf'] * 100)}%). {r['reason']}")
+            except AiError as ex:
+                out["ok"], out["msg"] = False, str(ex)
+            except Exception as ex:
+                out["ok"], out["msg"] = False, f"{type(ex).__name__}: {ex}"
+
+        threading.Thread(target=work, daemon=True).start()
+
+        def poll():
+            try:
+                if "msg" not in out:
+                    self.win.after(200, poll)
+                else:
+                    self.ai_status.set(("\u2714 " if out["ok"] else "\u2718 ") + out["msg"])
+            except tk.TclError:
+                pass       # a janela foi fechada durante o teste
+        self.win.after(200, poll)
+
     # ================= aba Velocidade =================
     def build_speed(self, nb):
         s = self.app.settings
@@ -4733,6 +5681,28 @@ class OptionsDialog:
         v["audio_formats"] = [i for i in AUDIO_PRESETS if self.v_aud[i].get()]
         v["video_cat"], v["audio_cat"] = self.v_vcat.get(), self.v_acat.get()
         v["ytdlp"], v["ffmpeg"] = self.v_ytdlp.get().strip(), self.v_ffmpeg.get().strip()
+
+        # classificação inteligente
+        sm = s["smart"]
+        sm["enabled"], sm["auto_create"] = bool(self.sm_on.get()), bool(self.sm_create.get())
+        sm["move_after"], sm["use_archive"] = bool(self.sm_move.get()), bool(self.sm_arch.get())
+        ai = self.ai_form()
+        if ai["enabled"] and not self.ai_on0:      # primeira vez que liga: deixa claro o que sai do computador
+            extra = ("\nTambém os nomes dos arquivos de dentro do compactado (até 40)." if ai["send_entries"] else "")
+            if not messagebox.askokcancel(
+                    "IA do Raio",
+                    "Com a IA ligada, quando as regras locais ficarem em dúvida o Raio envia à API da Anthropic, "
+                    "com a sua chave:\n\n\u2022 o nome do arquivo\n\u2022 o domínio do site (não o endereço completo)"
+                    + extra + "\n\nO conteúdo dos arquivos nunca é enviado. As consultas são cobradas na sua conta "
+                    "da Anthropic.\n\nA chave fica salva em texto simples no arquivo de configurações do Raio, "
+                    "neste computador.\n\nLigar a IA?", parent=self.win):
+                ai["enabled"] = False
+                self.ai_on.set(False)
+        if ai["enabled"] and not ai["key"] and not os.environ.get("ANTHROPIC_API_KEY"):
+            messagebox.showwarning("IA do Raio", "A IA está ligada, mas a chave da API está vazia: ela só vai "
+                                   "funcionar depois que você colar a chave.", parent=self.win)
+        self.ai_on0 = ai["enabled"]
+        sm["ai"] = ai
 
         # início automático com o Windows (fica no registro, não no settings.json)
         want = bool(self.v_auto.get())
@@ -5168,6 +6138,7 @@ class App:
         item(d, "delete", "Excluir", self.delete_sel, "Del")
         item(d, "delcomp", "Excluir concluídos", self.delete_completed)
         item(d, "redown", "Baixar novamente", self.redownload_sel)
+        item(d, "reclass", "Reclassificar (regras e IA)", self.reclassify_sel)
         d.add_separator()
         item(d, "qadd", "Adicionar à fila principal", self.queue_add)
         item(d, "qrem", "Remover da fila principal", self.queue_remove)
@@ -5504,7 +6475,7 @@ class App:
             "stop": any(d.status in ("Baixando", "Na fila") for d in sel),
             "stopall": any(d.status in ("Baixando", "Na fila") for d in self.items),
             "delete": bool(sel), "delcomp": any(d.status == "Concluído" for d in self.items),
-            "redown": bool(sel),
+            "redown": bool(sel), "reclass": any(d.status == "Concluído" for d in sel),
             "qadd": any(not d.queued and d.status != "Concluído" for d in sel),
             "qrem": any(d.queued for d in sel),
         }
@@ -5528,6 +6499,7 @@ class App:
         add("Iniciar download", self.resume_sel, any(d.status in ("Pausado", "Erro") for d in sel))
         add("Parar download", self.pause_sel, any(d.status in ("Baixando", "Na fila") for d in sel))
         add("Baixar novamente", self.redownload_sel, bool(sel))
+        add("Reclassificar (regras e IA)", self.reclassify_sel, any(d.status == "Concluído" for d in sel))
         m.add_separator()
         add("Adicionar à fila principal", self.queue_add, any(not d.queued and d.status != "Concluído" for d in sel))
         add("Remover da fila principal", self.queue_remove, any(d.queued for d in sel))
@@ -5585,7 +6557,7 @@ class App:
             i += 1
         return p
 
-    def register(self, parent, url, headers, path, category, description, info, remember, start):
+    def register(self, parent, url, headers, path, category, description, info, remember, start, auto=False):
         """Valida o destino escolhido na janela de informação e adiciona o download.
         Retorna True se foi adicionado (a janela pode fechar)."""
         folder, name = os.path.split(path)
@@ -5610,7 +6582,7 @@ class App:
         size, resumable = (info[0], info[1]) if info else (None, False)
         self.add(url, folder, self.settings["conns"], headers,
                  name=os.path.basename(path), path=path, size=size, resumable=resumable,
-                 probed=bool(info), description=description, category=category,
+                 probed=bool(info), description=description, category=category, auto_cat=bool(auto),
                  status="Na fila" if start else "Pausado", queued=not start)
         cats = self.settings["categories"]
         if remember and category in cats:
@@ -5619,8 +6591,8 @@ class App:
         save_cfg(self.settings)
         return True
 
-    def open_info(self, url, headers=None):
-        InfoDialog(self, url, headers or {})
+    def open_info(self, url, headers=None, hint=""):
+        InfoDialog(self, url, headers or {}, hint)
 
     def add_dialog(self, url=""):
         """Pede só a URL; em seguida abre a janela 'Informação do arquivo de download'."""
@@ -5660,6 +6632,185 @@ class App:
         e.select_range(0, "end")
 
     pl_jobs = None      # playlists em andamento (para o resumo no fim)
+
+    # ===== classificação inteligente =====
+    def smart_label_to_category(self, label, create=True):
+        """Categoria do usuário para o rótulo (reaproveita nomes parecidos); cria uma nova se permitido."""
+        s = self.settings
+        cats = s["categories"]
+        name = smart_category_name(label, cats)
+        if name:
+            return name
+        if not create or not s["smart"]["auto_create"]:
+            return ""
+        label = clean_label(label)
+        if not label:
+            return ""
+        if label in cats:
+            return label
+        cats[label] = {"folder": os.path.join(DEFAULT_FOLDER, safe_folder_name(label, "Geral")), "exts": [],
+                       "remember": False}
+        save_cfg(s)
+        try:
+            self.rebuild_categories()
+        except Exception as ex:
+            log(f"Categorias: {ex!r}")
+        log(f"Categoria criada automaticamente: {label}")
+        return label
+
+    def pick_category(self, name, url=""):
+        """Categoria para um arquivo ainda não baixado: pelo nome e pelo site. Sem pista clara, vale a regra das
+        extensões. Aqui nunca cria categoria nova (o usuário ainda pode desistir): isso fica para depois do download."""
+        s = self.settings
+        if s["smart"]["enabled"]:
+            try:
+                r = smart_classify(name, url)
+                if r["label"] and r["conf"] >= SMART_APPLY:
+                    c = self.smart_label_to_category(r["label"], create=False)
+                    if c:
+                        return c
+            except Exception as ex:
+                log(f"Classificação: {ex!r}")
+        return category_for(name, s["categories"])
+
+    def smart_refine(self, d, force=False):
+        """Depois do download: olha dentro do compactado, pergunta à IA se precisar e move o arquivo para a
+        categoria certa. Roda em segundo plano; o resultado volta por smart_event. Retorna True se começou."""
+        sm = self.settings["smart"]
+        if not sm["enabled"] or d.status != "Concluído" or not d.path or not os.path.isfile(d.path):
+            return False
+        if not force and (not d.auto_cat or d.smart_done):
+            return False
+        d.smart_done = True
+        threading.Thread(target=self._refine_worker, daemon=True,
+                         args=(d, d.path, d.name or os.path.basename(d.path), d.url, os.path.getsize(d.path),
+                               copy.deepcopy(sm), list(self.settings["categories"]), force)).start()
+        return True
+
+    @staticmethod
+    def _refine_worker(d, path, name, url, size, sm, cats, force):
+        res, err, fatal = None, "", False
+        try:
+            entries = list_archive(path) if sm["use_archive"] else None
+            res = smart_classify(name, url, entries)
+            res["source"] = "regras" + (" + conteúdo do compactado" if entries else "")
+            ai = sm["ai"]
+            ext = os.path.splitext(name)[1].lstrip(".").lower()
+            if ai["enabled"] and ext not in PLAIN_EXTS and (not res["label"] or res["conf"] < SMART_APPLY):
+                try:
+                    r2 = ai_classify(ai, name, url, entries, size, cats)
+                    if r2["label"] and r2["conf"] >= res["conf"]:
+                        res = dict(r2, source="IA")
+                except AiError as ex:
+                    err, fatal = str(ex), ex.fatal
+        except Exception as ex:
+            err = repr(ex)
+        TRAY_EVENTS.put(("smart", d, res, err, fatal, force))
+
+    def smart_event(self, d, res, err, fatal, force):
+        """Resultado da classificação (thread principal): escolhe a categoria e, se for o caso, move o arquivo."""
+        if d not in self.items:
+            return
+        sm = self.settings["smart"]
+        if err:
+            log(f"Classificação: {err}")
+            if fatal and not getattr(self, "_ai_warned", False):
+                self._ai_warned = True
+                messagebox.showwarning("IA do Raio", err + "\n\nA classificação continua só com as regras locais.",
+                                       parent=self.root)
+        moved = False
+        note = "sem opinião (nada mudou)"
+        try:
+            if res and res.get("label") and res["conf"] >= SMART_APPLY:
+                cat = self.smart_label_to_category(res["label"])
+                note = (f"{res['label']} ({res['source']}, {int(res['conf'] * 100)}%)" +
+                        (f": {res['reason']}" if res.get("reason") else ""))
+                if cat and cat != d.category:
+                    log(f'Classificação de "{d.name}": {d.category} -> {cat} [{note}]')
+                    if sm["move_after"]:
+                        moved = self.smart_move(d, cat, force, note)
+                    else:
+                        d.category = cat
+                        self.save()
+                elif cat:
+                    note += " — já estava na categoria certa"
+                else:
+                    note += " — sem categoria para isso (a criação automática está desligada)"
+            elif res and res.get("label"):
+                note = f"palpite fraco: {res['label']} ({int(res['conf'] * 100)}%), nada mudou"
+        except Exception as ex:
+            log(f"Classificação: {ex!r}")
+        if moved:
+            return          # o aviso (ou o relatório) vem quando o arquivo terminar de ser movido
+        if force:
+            self.reclass_report(d, note)
+        else:
+            self.finish_notify(d)
+
+    def smart_move(self, d, cat, force, note=""):
+        """Move o arquivo para a pasta da categoria, em segundo plano (pode ser outro disco).
+        Retorna True se o movimento começou (o fim chega por smart_moved)."""
+        folder = self.settings["categories"][cat]["folder"]
+        src = d.path
+        if not src or not os.path.isfile(src) or os.path.normpath(folder) == os.path.normpath(os.path.dirname(src)):
+            d.category = cat      # já está na pasta certa (ou o arquivo sumiu): só muda a categoria
+            self.save()
+            return False
+        dest = self.free_path(folder, os.path.basename(src))
+
+        def work():
+            try:
+                os.makedirs(folder, exist_ok=True)
+                shutil.move(src, dest)
+                TRAY_EVENTS.put(("smart_moved", d, cat, folder, dest, "", force, note))
+            except Exception as ex:
+                TRAY_EVENTS.put(("smart_moved", d, cat, folder, "", repr(ex), force, note))
+        threading.Thread(target=work, daemon=True).start()
+        return True
+
+    def smart_moved(self, d, cat, folder, dest, err, force, note):
+        if d in self.items:
+            if err:
+                log(f'Não consegui mover "{d.name}": {err}')
+                d.category = cat      # a categoria vale mesmo que o arquivo não tenha mudado de pasta
+                note += " — mas não consegui mover o arquivo: " + err[:80]
+            else:
+                d.folder, d.path, d.name, d.category = folder, dest, os.path.basename(dest), cat
+                log(f"Movido para {dest}")
+            self.save()
+            self.refresh_list()
+        if force:
+            self.reclass_report(d, note)
+        elif d in self.items:
+            self.finish_notify(d)
+
+    def reclassify_sel(self):
+        """Menu: classifica de novo os downloads concluídos selecionados (regras, conteúdo do compactado e IA)."""
+        items = [d for d in self.selected() if d.status == "Concluído" and d.path and os.path.isfile(d.path)]
+        if not items:
+            messagebox.showinfo("Reclassificar", "Selecione downloads concluídos cujo arquivo ainda exista.",
+                                parent=self.root)
+            return
+        if not self.settings["smart"]["enabled"]:
+            messagebox.showinfo("Reclassificar", "A classificação automática está desligada em Opções > Classificação.",
+                                parent=self.root)
+            return
+        self._reclass = {"n": len(items), "done": 0, "lines": []}
+        for d in items:
+            d.smart_done = False
+            if not self.smart_refine(d, force=True):
+                self._reclass["n"] -= 1
+
+    def reclass_report(self, d, note):
+        r = getattr(self, "_reclass", None)
+        if not r:
+            return
+        r["done"] += 1
+        r["lines"].append(f"\u2022 {d.name}: {note}")
+        if r["done"] >= r["n"]:
+            self._reclass = None
+            more = f"\n... e mais {len(r['lines']) - 12}" if len(r["lines"]) > 12 else ""
+            messagebox.showinfo("Reclassificação concluída", "\n".join(r["lines"][:12]) + more, parent=self.root)
 
     def open_url(self, url, headers=None):
         """Abre o fluxo certo para um endereço: playlist do YouTube (janela da playlist) ou arquivo comum."""
@@ -5829,21 +6980,21 @@ class App:
                                    f"Este endereço já está na lista:\n\n{dup.name or guess_name(url)}\n\n"
                                    "Adicionar mesmo assim?", parent=self.root)
 
-    def add_silent(self, url, headers, start):
+    def add_silent(self, url, headers, start, name=""):
         """Adiciona sem mostrar a janela 'Informação do arquivo' (pasta pela categoria, nome pelo servidor)."""
         cats = self.settings["categories"]
-        cat = category_for(guess_name(url), cats)
-        return self.add(url, cats[cat]["folder"], self.settings["conns"], headers, category=cat,
+        cat = self.pick_category(name or guess_name(url), url)
+        return self.add(url, cats[cat]["folder"], self.settings["conns"], headers, category=cat, auto_cat=True,
                         status="Na fila" if start else "Pausado", queued=not start)
 
-    def on_new_link(self, url, headers):
+    def on_new_link(self, url, headers, name=""):
         """Link vindo do navegador: mostra a janela de informação ou adiciona direto, conforme as Opções."""
         if not self.check_duplicate(url):
             return
         if self.settings["show_start"]:
-            self.open_info(url, headers)
+            self.open_info(url, headers, name)
         else:
-            self.add_silent(url, headers, start=not self.settings["start_queue_only"])
+            self.add_silent(url, headers, start=not self.settings["start_queue_only"], name=name)
 
     def scan_file(self, d):
         """Verificação contra vírus (programa externo) depois que o download termina."""
@@ -6034,9 +7185,9 @@ class App:
             if u in seen:
                 continue
             seen.add(u)
-            cat = category_for(guess_name(u), cats)
+            cat = self.pick_category(guess_name(u), u)
             self.add(u, folder or cats[cat]["folder"], self.settings["conns"], {}, category=cat,
-                     status="Na fila" if start else "Pausado", queued=not start)
+                     auto_cat=not folder, status="Na fila" if start else "Pausado", queued=not start)
             n += 1
         return n
 
@@ -6203,6 +7354,17 @@ class App:
         self.progress[id(d)] = ProgressDialog(self, d)
 
     def finished(self, d):
+        """Download concluído. Se o Raio escolheu a categoria sozinho, primeiro olha dentro do arquivo (e pergunta
+        à IA, se estiver ligada) e move para a pasta certa; o aviso e a verificação de vírus vêm depois, já com
+        o caminho final (smart_event -> finish_notify)."""
+        dlg = self.progress.get(id(d))
+        if dlg:
+            dlg.close()
+        if not getattr(d, "media", {}).get("quiet") and self.smart_refine(d):
+            return
+        self.finish_notify(d)
+
+    def finish_notify(self, d):
         try:
             self.scan_file(d)
         except Exception as ex:
@@ -6309,7 +7471,7 @@ class App:
                     log(f"Vídeo: {ex!r}")
                 continue
             try:
-                self.on_new_link(j["url"], j["headers"])
+                self.on_new_link(j["url"], j["headers"], j.get("name", ""))
             except Exception:
                 # se a janela falhar por qualquer motivo, não perde o download: adiciona com os padrões
                 self.add(j["url"], DEFAULT_FOLDER, self.settings["conns"], j["headers"])
@@ -6457,6 +7619,10 @@ class App:
                     self.finish_install(ev[1], ev[2])
                 elif isinstance(ev, tuple) and ev[0] == "av":
                     self.show_av_result(ev[1], ev[2], ev[3])
+                elif isinstance(ev, tuple) and ev[0] == "smart":
+                    self.smart_event(*ev[1:])
+                elif isinstance(ev, tuple) and ev[0] == "smart_moved":
+                    self.smart_moved(*ev[1:])
                 elif isinstance(ev, tuple) and ev[0] == "media_setup":
                     self.offer_components()
                 elif isinstance(ev, tuple) and ev[0] == "ytdlp_update":

@@ -25,6 +25,15 @@ Ela roda "Raio.exe --install-components", que baixa do GitHub o que faltar para 
 computador abrir o Raio, ele oferece a instalacao na primeira vez que um video for pedido.
 Para instalar a qualquer momento: Raio.exe --install-components
 
+CLASSIFICACAO INTELIGENTE
+Opcoes > Classificacao. Quando o Raio escolhe a categoria sozinho (voce nao mexeu nela na janela de informacao),
+ao terminar o download ele olha o nome, o site e, em ZIP/RAR/7z/TAR/ISO, a lista de arquivos de dentro (sem extrair)
+e decide entre Jogos, Programas, Cursos, Series, Filmes, Musica, HQs e Mangas, Fotos, Design, Livros, Documentos e
+Sistemas. Se a categoria ainda nao existir ele cria (pasta em Downloads\<nome>) e move o arquivo. Funciona offline.
+Opcional: IA da Anthropic (chave propria, desligada por padrao) para os casos em que as regras ficam em duvida.
+Para classificar de novo o que ja esta na lista: botao direito > Reclassificar.
+Para mudar o que ele cria, renomeie a categoria em Opcoes > Salvar em: o Raio reaproveita nomes parecidos.
+
 EXTENSAO DO NAVEGADOR
 Com os IDs da loja preenchidos em installer.iss (ChromeExtId/EdgeExtId), o instalador registra a extensao no
 Chrome e no Edge e eles a instalam sozinhos na proxima abertura; o usuario so clica em "Ativar extensao" no aviso.
