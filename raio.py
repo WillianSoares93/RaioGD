@@ -560,9 +560,11 @@ def load_cfg():
                 for k in ("enabled", "send_entries"):
                     if k in ai:
                         s["smart"]["ai"][k] = bool(ai[k])
-                for k in ("model", "base_url", "key"):
-                    if isinstance(ai.get(k), str) and (ai[k].strip() or k == "key"):
+                for k in ("provider", "model", "base_url", "key"):
+                    if isinstance(ai.get(k), str):
                         s["smart"]["ai"][k] = ai[k].strip()
+                if s["smart"]["ai"]["provider"] not in ("anthropic", "openai"):
+                    s["smart"]["ai"]["provider"] = "anthropic"
     except Exception:
         pass
     return s
@@ -604,7 +606,7 @@ def category_for(name, cats):
 # ====================================================================================
 SMART_APPLY = 0.6   # confiança mínima para o Raio escolher a categoria sozinho
 SMART_DEFAULT = {"enabled": True, "auto_create": True, "move_after": True, "use_archive": True, "peek": True,
-                 "ai": {"enabled": False, "send_entries": False, "model": "claude-haiku-5-5",
+                 "ai": {"enabled": False, "send_entries": False, "provider": "anthropic", "model": "claude-haiku-5-5",
                         "base_url": "https://api.anthropic.com", "key": ""}}
 LIST_MAX = 4000     # nomes lidos de dentro de um compactado (o suficiente para classificar)
 SMART_PRE = {}      # url -> decisão da IA tomada antes do download (para não pagar duas vezes)
@@ -1461,6 +1463,41 @@ def smart_classify(name, url="", entries=None):
 # ---------------------------------------------------------------------------
 #  IA opcional (API da Anthropic, com a chave do usuário)
 # ---------------------------------------------------------------------------
+# serviços da lista das Opções: (nome, formato da API, endereço, modelo sugerido, dica)
+AI_SERVICES = (
+    ("Anthropic (Claude)", "anthropic", "https://api.anthropic.com", "claude-haiku-5-5",
+     "Chave em console.anthropic.com. A API é cobrada à parte (não entra no plano do claude.ai)."),
+    ("Google Gemini (tem plano gratuito)", "openai", "https://generativelanguage.googleapis.com/v1beta/openai",
+     "gemini-3.5-flash-lite",
+     "Chave grátis no Google AI Studio (aistudio.google.com), sem cartão. No plano gratuito o Google pode usar o "
+     "conteúdo enviado para melhorar os produtos dele e pessoas podem revisá-lo (aqui: só nome do arquivo e domínio)."),
+    ("Ollama (no seu PC, grátis)", "openai", "http://localhost:11434/v1", "llama3.2",
+     "Roda no seu PC: grátis e nada sai do computador. Instale o Ollama, baixe um modelo e escreva o nome dele em "
+     "Modelo; a chave pode ficar vazia."),
+    ("Outro (compatível com OpenAI: Groq, OpenRouter...)", "openai", "", "",
+     "Serviço no formato da OpenAI (Groq, OpenRouter, LM Studio...): informe o endereço da API, o modelo e a chave."),
+)
+
+
+def ai_service_label(ai):
+    """Nome do serviço na lista das Opções, deduzido da configuração salva."""
+    if ai.get("provider") != "openai":
+        return AI_SERVICES[0][0]
+    base = (ai.get("base_url") or "").strip().rstrip("/").lower()
+    for nm, _prov, url, _model, _tip in AI_SERVICES[1:3]:
+        if url and base.startswith(url.lower().rstrip("/")):
+            return nm
+    return AI_SERVICES[3][0]
+
+
+def ai_destination(ai):
+    """Domínio para onde as consultas vão (para mostrar ao usuário)."""
+    base = (ai.get("base_url") or "").strip()
+    if not base and ai.get("provider") != "openai":
+        base = "https://api.anthropic.com"
+    return urllib.parse.urlparse(base).hostname or ""
+
+
 class AiError(Exception):
     def __init__(self, msg, fatal=False):
         super().__init__(msg)
@@ -1475,15 +1512,35 @@ AI_SYSTEM = ("Você classifica arquivos baixados da internet em categorias de pa
              'confidence 0. "reason" tem no máximo 12 palavras.')
 
 
+def _ai_http_error(ex):
+    """Mensagem de erro que o serviço devolveu (cada um usa um formato)."""
+    try:
+        j = json.loads(ex.read().decode("utf-8", "replace"))
+        if isinstance(j, list) and j:
+            j = j[0]
+        e = j.get("error", j) if isinstance(j, dict) else j
+        return str(e.get("message") if isinstance(e, dict) else e)[:200]
+    except Exception:
+        return str(ex.reason or "")[:200]
+
+
 def ai_classify(ai, name, url, entries, size, cats):
-    """Pergunta à IA qual é a categoria. Envia só o nome do arquivo, o domínio do site e (se permitido)
-    os nomes de dentro do compactado. Retorna {"label", "conf", "reason"} ou levanta AiError."""
-    key = (ai.get("key") or os.environ.get("ANTHROPIC_API_KEY") or "").strip()
-    if not key:
-        raise AiError("A IA está ligada, mas falta a chave da API (Opções > Classificação).", True)
-    base = (ai.get("base_url") or "https://api.anthropic.com").strip().rstrip("/")
-    if not (base.startswith("https://") or re.match(r"http://(localhost|127\.0\.0\.1)(:|/|$)", base)):
+    """Pergunta à IA qual é a categoria. Envia só o nome do arquivo, o domínio do site e (se permitido) os nomes de
+    dentro do compactado. Fala o formato da Anthropic ou o da OpenAI (Gemini, Ollama, Groq, OpenRouter...).
+    Retorna {"label", "conf", "reason"} ou levanta AiError."""
+    openai = ai.get("provider") == "openai"
+    base = (ai.get("base_url") or ("" if openai else "https://api.anthropic.com")).strip().rstrip("/")
+    local = bool(re.match(r"http://(localhost|127\.0\.0\.1)(:|/|$)", base))
+    key = (ai.get("key") or ("" if openai else os.environ.get("ANTHROPIC_API_KEY")) or "").strip()
+    model = (ai.get("model") or ("" if openai else "claude-haiku-5-5")).strip()
+    if not base:
+        raise AiError("Falta o endereço da API (Opções > Classificação).", True)
+    if not (base.startswith("https://") or local):
         raise AiError("O endereço da API precisa começar com https://.", True)
+    if not key and not (openai and local):
+        raise AiError("A IA está ligada, mas falta a chave da API (Opções > Classificação).", True)
+    if not model:
+        raise AiError("Informe o modelo da IA (Opções > Classificação).", True)
     host = urllib.parse.urlparse(url or "").hostname or ""
     lines = [f"Arquivo: {name}"]
     if host:
@@ -1495,24 +1552,39 @@ def ai_classify(ai, name, url, entries, size, cats):
         lines.append("Dentro do compactado:\n" + "\n".join(shown) +
                      (f"\n(e mais {len(entries) - 40} itens)" if len(entries) > 40 else ""))
     lines.append("Categorias existentes do usuário: " + ", ".join(cats))
-    body = json.dumps({"model": (ai.get("model") or "claude-haiku-5-5").strip(), "max_tokens": 150,
-                       "system": AI_SYSTEM,
-                       "messages": [{"role": "user", "content": "\n".join(lines)}]}).encode("utf-8")
-    req = urllib.request.Request(base + "/v1/messages", data=body, method="POST", headers={
-        "content-type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01"})
+    user_msg = "\n".join(lines)
+    if openai:
+        endpoint = base if base.endswith("/chat/completions") else base + "/chat/completions"
+        payload = {"model": model, "max_tokens": 800, "temperature": 0,
+                   "messages": [{"role": "system", "content": AI_SYSTEM}, {"role": "user", "content": user_msg}]}
+        if "generativelanguage.googleapis.com" in base:
+            payload["reasoning_effort"] = "minimal"        # os modelos Gemini 3 pensam antes de responder: o mínimo basta
+        headers = {"content-type": "application/json"}
+        if key:
+            headers["authorization"] = "Bearer " + key
+    else:
+        endpoint = base + "/v1/messages"
+        payload = {"model": model, "max_tokens": 150, "system": AI_SYSTEM,
+                   "messages": [{"role": "user", "content": user_msg}]}
+        headers = {"content-type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01"}
+    req_ = urllib.request.Request(endpoint, data=json.dumps(payload).encode("utf-8"), method="POST", headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=25) as r:
+        with urllib.request.urlopen(req_, timeout=25) as r:
             data = json.loads(r.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as ex:
-        try:
-            msg = json.loads(ex.read().decode("utf-8", "replace"))["error"]["message"]
-        except Exception:
-            msg = ex.reason or ""
-        txt = f"A IA respondeu HTTP {ex.code}: {str(msg)[:200]}"
-        raise AiError(txt, ex.code in (400, 401, 403, 404))
+        # 400/401/403/404 = chave, modelo ou saldo errados (o Gemini usa 400 para chave inválida): não adianta repetir
+        raise AiError(f"A IA respondeu HTTP {ex.code}: {_ai_http_error(ex)}", ex.code in (400, 401, 403, 404))
     except Exception as ex:
         raise AiError(f"Não consegui falar com a IA: {type(ex).__name__}: {str(ex)[:120]}")
-    text = "".join(b.get("text", "") for b in (data.get("content") or []) if isinstance(b, dict))
+    try:
+        if openai:
+            content = data["choices"][0]["message"]["content"] or ""
+            text = content if isinstance(content, str) else "".join(
+                p.get("text", "") for p in content if isinstance(p, dict))
+        else:
+            text = "".join(b.get("text", "") for b in (data.get("content") or []) if isinstance(b, dict))
+    except Exception:
+        text = ""
     m = re.search(r"\{.*\}", text, re.S)
     try:
         j = json.loads(m.group(0))
@@ -5709,6 +5781,10 @@ class OptionsDialog:
         self.ai_on, self.ai_ent = tk.BooleanVar(value=ai["enabled"]), tk.BooleanVar(value=ai["send_entries"])
         self.ai_model, self.ai_url = tk.StringVar(value=ai["model"]), tk.StringVar(value=ai["base_url"])
         self.ai_key, self.ai_status = tk.StringVar(value=ai["key"]), tk.StringVar()
+        self.ai_prov = tk.StringVar(value=ai["provider"])
+        self.ai_service = tk.StringVar(value=ai_service_label(ai))
+        self.ai_hint = tk.StringVar(value=next(x[4] for x in AI_SERVICES if x[0] == self.ai_service.get()))
+        self.ai_dest0 = ai_destination(ai) if ai["enabled"] else ""     # para onde as consultas já estavam indo
         self.ai_on0 = ai["enabled"]
 
         ttk.Checkbutton(t, text="Classificar os downloads automaticamente (entender o que é o arquivo)",
@@ -5726,15 +5802,22 @@ class OptionsDialog:
 
         lf = ttk.LabelFrame(t, text="IA online (opcional, desligada por padrão)", padding=8)
         lf.pack(fill="x", pady=(12, 0))
-        ttk.Checkbutton(lf, text="Usar uma IA da Anthropic nos casos em que as regras ficarem em dúvida",
+        ttk.Checkbutton(lf, text="Usar uma IA online nos casos em que as regras ficarem em dúvida",
                         variable=self.ai_on).pack(anchor="w")
         ttk.Label(lf, wraplength=520, justify="left", foreground="#555555",
-                  text="Você usa a sua própria chave da API (console.anthropic.com); as consultas são cobradas na sua "
-                       "conta, em centavos. Vão para a IA só o nome do arquivo e o domínio do site. O conteúdo dos "
-                       "arquivos nunca é enviado."
+                  text="Serve para reconhecer títulos que as regras não conhecem (ex.: o nome de um jogo). Vão para a "
+                       "IA só o nome do arquivo e o domínio do site; o conteúdo dos arquivos nunca é enviado."
                   ).pack(anchor="w", pady=(2, 4))
         ttk.Checkbutton(lf, text="Enviar também os nomes dos arquivos de dentro do compactado (até 40)",
                         variable=self.ai_ent).pack(anchor="w", padx=(18, 0))
+        r = ttk.Frame(lf)
+        r.pack(fill="x", pady=(6, 0))
+        ttk.Label(r, text="Serviço:", width=16).pack(side="left")
+        cb = ttk.Combobox(r, textvariable=self.ai_service, values=[x[0] for x in AI_SERVICES], state="readonly")
+        cb.pack(side="left", fill="x", expand=True)
+        cb.bind("<<ComboboxSelected>>", self.on_ai_service)
+        ttk.Label(lf, textvariable=self.ai_hint, wraplength=520, justify="left",
+                  foreground="#555555").pack(anchor="w", pady=(3, 0))
         for text, var, show in (("Chave da API:", self.ai_key, "\u2022"), ("Modelo:", self.ai_model, ""),
                                 ("Endereço da API:", self.ai_url, "")):
             r = ttk.Frame(lf)
@@ -5745,16 +5828,28 @@ class OptionsDialog:
         r.pack(fill="x", pady=(8, 0))
         ttk.Button(r, text="Testar a IA", command=self.test_ai).pack(side="left")
         ttk.Label(lf, textvariable=self.ai_status, wraplength=520, justify="left").pack(anchor="w", pady=(4, 0))
-        ttk.Label(t, wraplength=540, justify="left", foreground="#555555",
-                  text="Dica: botão direito em um download concluído > Reclassificar, para classificar de novo "
-                       "os arquivos que já estão na lista."
-                  ).pack(anchor="w", pady=(10, 0))
+
+    def on_ai_service(self, _event=None):
+        """Escolheu um serviço na lista: preenche o formato, o endereço e o modelo sugerido."""
+        for nm, prov, url, model, tip in AI_SERVICES:
+            if nm == self.ai_service.get():
+                self.ai_prov.set(prov)
+                if url:
+                    self.ai_url.set(url)
+                    self.ai_model.set(model)
+                elif self.ai_url.get().strip() in {x[2] for x in AI_SERVICES}:
+                    self.ai_url.set("")          # "Outro": não deixa o endereço de outro serviço
+                    self.ai_model.set("")
+                self.ai_key.set("")              # a chave é de cada serviço: nunca manda a de um para outro
+                self.ai_hint.set(tip)
+                self.ai_status.set("Cole a chave deste serviço." if "local" not in url else "")
+                break
 
     def ai_form(self):
-        d = SMART_DEFAULT["ai"]
         return {"enabled": bool(self.ai_on.get()), "send_entries": bool(self.ai_ent.get()),
-                "model": self.ai_model.get().strip() or d["model"],
-                "base_url": self.ai_url.get().strip() or d["base_url"], "key": self.ai_key.get().strip()}
+                "provider": "openai" if self.ai_prov.get() == "openai" else "anthropic",
+                "model": self.ai_model.get().strip(), "base_url": self.ai_url.get().strip(),
+                "key": self.ai_key.get().strip()}
 
     def test_ai(self):
         """Pergunta à IA sobre um arquivo de exemplo, para conferir chave, modelo e endereço."""
@@ -5883,20 +5978,30 @@ class OptionsDialog:
         sm["move_after"], sm["use_archive"] = bool(self.sm_move.get()), bool(self.sm_arch.get())
         sm["peek"] = bool(self.sm_peek.get())
         ai = self.ai_form()
-        if ai["enabled"] and not self.ai_on0:      # primeira vez que liga: deixa claro o que sai do computador
+        dest = ai_destination(ai)
+        is_local = ai["provider"] == "openai" and dest in ("localhost", "127.0.0.1")
+        if ai["enabled"] and not is_local and (not self.ai_on0 or dest != self.ai_dest0):
+            # primeira vez que liga (ou mudou de serviço): deixa claro o que sai do computador
             extra = ("\nTambém os nomes dos arquivos de dentro do compactado (até 40)." if ai["send_entries"] else "")
+            google = ("\n\nNo plano gratuito do Google, o conteúdo enviado pode ser usado para melhorar os produtos "
+                      "do Google e revisado por pessoas (veja os termos do serviço)." if "googleapis.com" in dest else "")
             if not messagebox.askokcancel(
                     "IA do Raio",
-                    "Com a IA ligada, quando as regras locais ficarem em dúvida o Raio envia à API da Anthropic, "
-                    "com a sua chave:\n\n\u2022 o nome do arquivo\n\u2022 o domínio do site (não o endereço completo)"
-                    + extra + "\n\nO conteúdo dos arquivos nunca é enviado. As consultas são cobradas na sua conta "
-                    "da Anthropic.\n\nA chave fica salva em texto simples no arquivo de configurações do Raio, "
-                    "neste computador.\n\nLigar a IA?", parent=self.win):
+                    f"Com a IA ligada, quando as regras locais ficarem em dúvida o Raio envia a {dest}, com a sua "
+                    "chave:\n\n\u2022 o nome do arquivo\n\u2022 o domínio do site (não o endereço completo)" + extra +
+                    "\n\nO conteúdo dos arquivos nunca é enviado. Conforme o plano do serviço, as consultas podem ser "
+                    "cobradas na sua conta." + google + "\n\nA chave fica salva em texto simples no arquivo de "
+                    "configurações do Raio, neste computador.\n\nLigar a IA?", parent=self.win):
                 ai["enabled"] = False
                 self.ai_on.set(False)
-        if ai["enabled"] and not ai["key"] and not os.environ.get("ANTHROPIC_API_KEY"):
-            messagebox.showwarning("IA do Raio", "A IA está ligada, mas a chave da API está vazia: ela só vai "
-                                   "funcionar depois que você colar a chave.", parent=self.win)
+        if ai["enabled"]:
+            if ai["provider"] == "openai" and not ai["model"]:
+                messagebox.showwarning("IA do Raio", "Falta escrever o modelo da IA (campo Modelo).", parent=self.win)
+            elif not ai["key"] and not (ai["provider"] == "openai" and is_local) and \
+                    not (ai["provider"] == "anthropic" and os.environ.get("ANTHROPIC_API_KEY")):
+                messagebox.showwarning("IA do Raio", "A IA está ligada, mas a chave da API está vazia: ela só vai "
+                                       "funcionar depois que você colar a chave.", parent=self.win)
+        self.ai_dest0 = dest if ai["enabled"] else ""
         self.ai_on0 = ai["enabled"]
         sm["ai"] = ai
 
