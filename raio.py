@@ -1504,12 +1504,16 @@ class AiError(Exception):
         self.fatal = fatal       # True = não adianta tentar de novo (chave/modelo/saldo); avisa o usuário uma vez
 
 
-AI_SYSTEM = ("Você classifica arquivos baixados da internet em categorias de pasta. Responda SOMENTE com um objeto "
-             'JSON, sem texto em volta: {"label": "...", "confidence": 0.0, "reason": "..."}. '
-             '"label" é a categoria, em português, com 1 a 3 palavras (exemplos: Jogos, Programas, Cursos, Séries, '
-             "Filmes, Música, HQs e Mangás, Fotos, Design, Livros, Documentos, Sistemas). Se alguma das categorias "
-             'existentes do usuário servir, use exatamente o nome dela. Se não der para saber, responda label "" e '
-             'confidence 0. "reason" tem no máximo 12 palavras.')
+AI_SYSTEM = ("Você classifica arquivos baixados da internet em categorias de pasta, pelo QUE O ARQUIVO É (o conteúdo): "
+             "jogo, programa, curso, série, filme, música, HQ ou mangá, fotos, design, livro, documento, sistema "
+             "operacional etc. O formato (zip, rar, 7z, iso, exe) NÃO é categoria: um jogo dentro de um .rar é um jogo. "
+             "Nunca responda Compactados, Arquivos, Geral nem Outros. Use o seu conhecimento para reconhecer títulos de "
+             "jogos, filmes, séries e programas pelo nome. Responda SOMENTE com um objeto JSON, sem texto em volta: "
+             '{"label": "...", "confidence": 0.0, "reason": "..."}. "label" tem de 1 a 3 palavras, em português '
+             "(exemplos: Jogos, Programas, Cursos, Séries, Filmes, Música, HQs e Mangás, Fotos, Design, Livros, "
+             "Documentos, Sistemas). Se uma das categorias existentes do usuário descrever o conteúdo, use exatamente "
+             'o nome dela. Só responda label "" e confidence 0 se realmente não der para saber. "reason" tem no '
+             "máximo 12 palavras.")
 
 
 def _ai_http_error(ex):
@@ -1551,7 +1555,9 @@ def ai_classify(ai, name, url, entries, size, cats):
         shown = [e[:80] for e in entries[:40]]
         lines.append("Dentro do compactado:\n" + "\n".join(shown) +
                      (f"\n(e mais {len(entries) - 40} itens)" if len(entries) > 40 else ""))
-    lines.append("Categorias existentes do usuário: " + ", ".join(cats))
+    usable = [c for c in cats if _norm(c) not in GENERIC_LABELS]      # "Compactados"/"Geral" descrevem o formato, não o conteúdo
+    if usable:
+        lines.append("Categorias existentes do usuário: " + ", ".join(usable))
     user_msg = "\n".join(lines)
     if openai:
         endpoint = base if base.endswith("/chat/completions") else base + "/chat/completions"
@@ -3400,6 +3406,7 @@ class InfoDialog:
     def _smart_thread(self):
         """Depois do tamanho: descobre o que é o arquivo olhando dentro do compactado ainda no servidor (alguns
         pedidos Range, sem baixar) e, se a IA estiver ligada e as regras em dúvida, perguntando a ela."""
+        note = ""
         try:
             res = self.result.get("res")
             sm = self.app.settings["smart"]
@@ -3413,6 +3420,7 @@ class InfoDialog:
                 r, err, _fatal = smart_decide(sm, name, self.url, entries, size or 0, list(self.cats))
                 if err:
                     log(f"Classificação (antes do download): {err}")
+                    note = "IA: " + err
                 if r["label"]:
                     if r.get("source") == "IA":
                         if len(SMART_PRE) > 100:
@@ -3421,33 +3429,60 @@ class InfoDialog:
                     log(f'Classificação prévia de "{name}": {r["label"]} ({r["source"]}, {int(r["conf"] * 100)}%)'
                         + (f': {r["reason"]}' if r.get("reason") else ""))
                     self.result["smart"] = r
+                elif not err:
+                    log(f'Classificação prévia de "{name}": sem sugestão ({r["source"]})')
+                    note = "sem sugestão" + ("" if sm["ai"]["enabled"] else " (a IA está desligada)")
         except Exception as ex:
             log(f"Classificação (antes do download): {ex!r}")
+            note = "erro na classificação: " + repr(ex)[:60]
+        self.result["smart_note"] = note
         self.result["smart_done"] = True
 
+    TITLE = "Informação do arquivo de download"
+
+    def set_status(self, text=""):
+        """Mostra no título da janela o que a classificação está fazendo ou concluiu."""
+        try:
+            self.win.title(self.TITLE + (f" \u2014 {text[:90]}" if text else ""))
+        except tk.TclError:
+            pass
+
     def poll_smart(self):
-        """Quando a classificação prévia chega, ajusta a categoria (se o usuário ainda não mexeu nela nem na pasta)."""
+        """Quando a classificação prévia chega, ajusta a categoria (se o usuário ainda não mexeu nela nem na pasta)
+        e diz no título da janela o que concluiu."""
         try:
             if not self.win.winfo_exists():
                 return
         except tk.TclError:
             return
         if not self.result.get("smart_done"):
+            if self.result.get("done") and self.app.settings["smart"]["enabled"] and not getattr(self, "_analyzing", False):
+                self._analyzing = True
+                self.set_status("analisando o arquivo...")
             self.win.after(200, self.poll_smart)
             return
         r, cur = self.result.get("smart"), self.cat_var.get()
-        if not r or r["conf"] < SMART_APPLY or self.cat_touched or cur not in self.cats:
-            return
-        folder, name = os.path.split(self.path_var.get())
-        if os.path.normpath(folder) != os.path.normpath(self.cats[cur]["folder"]):
-            return          # o usuário já escolheu outra pasta
-        cat = self.pick(name or self.guess, r)
-        if cat != cur:
-            self.cat_var.set(cat)
-            self.remember.set(bool(self.cats[cat].get("remember")))
-            self.path_var.set(os.path.join(self.cats[cat]["folder"], name))
-            self.sync_folder()
-            self.refresh_paths()
+        note = self.result.get("smart_note", "")
+        if r:
+            pct, src = int(r["conf"] * 100), ("IA" if r.get("source") == "IA" else "regras")
+            if r["conf"] < SMART_APPLY:
+                note = f"palpite fraco: {r['label']} ({src}, {pct}%)"
+            elif self.cat_touched or cur not in self.cats:
+                note = f"sugestão: {r['label']}, mas você já escolheu a categoria"
+            else:
+                folder, name = os.path.split(self.path_var.get())
+                if os.path.normpath(folder) != os.path.normpath(self.cats[cur]["folder"]):
+                    note = f"sugestão: {r['label']}, mas você já escolheu a pasta"
+                else:
+                    cat = self.pick(name or self.guess, r)
+                    if cat != cur:
+                        self.cat_var.set(cat)
+                        self.remember.set(bool(self.cats[cat].get("remember")))
+                        self.path_var.set(os.path.join(self.cats[cat]["folder"], name))
+                        self.sync_folder()
+                        self.refresh_paths()
+                    note = f"sugestão: {cat} ({src}, {pct}%)"
+        self.set_status(note)
 
     # ---------- ações dos campos ----------
     def sync_folder(self):
@@ -5857,14 +5892,14 @@ class OptionsDialog:
         self.ai_status.set("Testando a IA...")
         out = {}
 
+        cats = list(self.app.settings["categories"])
+
         def work():
             try:
-                r = ai_classify(ai, "Jogo Exemplo Setup (FitGirl Repack).zip", "https://exemplo.com/jogo.zip",
-                                ["Jogo/UnityPlayer.dll", "Jogo/Jogo.exe", "Jogo/steam_api64.dll"], 4 << 30,
-                                ["Compactados", "Geral"])
+                r = ai_classify(ai, "God-Of-War-Collection.rar", "https://exemplo.com/download/arquivo", None, 15 << 30, cats)
                 out["ok"] = True
-                out["msg"] = (f"Funcionou. Para um arquivo de teste, a IA respondeu: {r['label'] or '(sem opinião)'} "
-                              f"({int(r['conf'] * 100)}%). {r['reason']}")
+                out["msg"] = (f"Funcionou. Para o arquivo de teste \"God-Of-War-Collection.rar\" a IA respondeu: "
+                              f"{r['label'] or '(sem opinião)'} ({int(r['conf'] * 100)}%). {r['reason']}")
             except AiError as ex:
                 out["ok"], out["msg"] = False, str(ex)
             except Exception as ex:
