@@ -245,8 +245,8 @@ begin
   // 2 = outro programa já foi escolhido no Windows, e só o usuário pode trocar
   if (ResultCode = 2) and (not WizardSilent) then
   begin
-    MsgBox('Outro programa já é o padrão para torrents neste computador, e o Windows só deixa você trocar.' +
-      #13#10 + #13#10 + 'Na tela que vai abrir, escolha o Raio para o tipo .torrent e para o protocolo MAGNET.',
+    MsgBox('Outro programa já é o padrão para torrents neste computador, e o Windows só deixa você trocar.' + #13#10 + #13#10 +
+      'Na tela que vai abrir, escolha o Raio para o tipo .torrent e para o protocolo MAGNET.',
       mbInformation, MB_OK);
     ShellExecAsOriginalUser('open', 'ms-settings:defaultapps', '', '', SW_SHOWNORMAL, ewNoWait, Ignored);
   end;
