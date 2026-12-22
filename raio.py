@@ -3077,7 +3077,14 @@ class Aria2:
                         "--show-console-readout=false", "--max-concurrent-downloads=1000",
                         "--rpc-max-request-size=32M", "--rpc-save-upload-metadata=false", "--enable-dht=true",
                         "--bt-enable-lpd=true", "--enable-peer-exchange=true", "--auto-save-interval=30",
-                        f"--dht-file-path={os.path.join(TORRENT_DIR, 'dht.dat')}"]
+                        f"--dht-file-path={os.path.join(TORRENT_DIR, 'dht.dat')}",
+                        # o aria2 não traz nenhum ponto de entrada: sem isto uma instalação nova não entra na DHT
+                        "--dht-entry-point=dht.transmissionbt.com:6881",
+                        f"--log={os.path.join(APP_DIR, 'aria2.log')}", "--log-level=notice"]
+            try:   # o diagnóstico vale para a sessão atual: não deixa o arquivo crescer para sempre
+                os.remove(os.path.join(APP_DIR, "aria2.log"))
+            except OSError:
+                pass
             try:
                 self.proc = subprocess.Popen(self.cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                              stderr=subprocess.DEVNULL, creationflags=NOWIN)
