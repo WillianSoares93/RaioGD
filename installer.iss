@@ -38,8 +38,6 @@ Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortugue
 Name: "desktopicon"; Description: "Criar atalho na área de trabalho"
 Name: "autostart"; Description: "Iniciar o Raio junto com o Windows"
 Name: "torrentassoc"; Description: "Usar o Raio para abrir arquivos .torrent e links magnet"
-Name: "videocomponents"; Description: "Baixar os componentes para baixar vídeos de sites (yt-dlp, Deno e ffmpeg - cerca de 250 MB, precisa de internet)"
-Name: "torrentcomponent"; Description: "Baixar o componente para torrents e links magnet (aria2 - cerca de 6 MB, precisa de internet) e liberá-lo no firewall em redes privadas"
 
 [Files]
 Source: "dist\Raio.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -110,6 +108,39 @@ type
 var
   CompFile, CompDir, CompLastText: String;
   CompLastPct: Integer;
+  CompPage: TInputOptionWizardPage;
+
+// ===== Componentes obrigatórios: o usuário aceita ou a instalação é cancelada =====
+procedure InitializeWizard;
+begin
+  CompPage := CreateInputOptionPage(wpSelectTasks,
+    'Componentes necessários', 'O Raio precisa deles para baixar vídeos e torrents',
+    'Ao aceitar, o instalador:' + #13#10 + #13#10 +
+    '- baixa da internet o yt-dlp, o Deno e o ffmpeg, para vídeos (cerca de 250 MB);' + #13#10 +
+    '- baixa o aria2, para torrents e links magnet (cerca de 6 MB);' + #13#10 +
+    '- libera o aria2 no firewall em redes privadas e bloqueia conexões de entrada em redes públicas.' + #13#10 + #13#10 +
+    'São programas gratuitos de terceiros, cada um com a própria licença. Se você rejeitar, o Raio não será instalado.',
+    True, False);
+  CompPage.Add('Aceito');
+  CompPage.Add('Rejeito');
+  // instalação silenciosa não tem quem responda: segue como aceita (como antes, em que já vinham marcados)
+  if WizardSilent then
+    CompPage.Values[0] := True;
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  Result := True;
+  if CurPageID <> CompPage.ID then
+    Exit;
+  if CompPage.Values[0] then
+    Exit;
+  Result := False;
+  if CompPage.Values[1] then
+    WizardForm.Close      // o próprio Inno pergunta se é para sair mesmo da instalação
+  else
+    MsgBox('Escolha "Aceito" ou "Rejeito" para continuar.', mbInformation, MB_OK);
+end;
 
 function PeekMessage(var lpMsg: TMsgRec; hWnd: LongWord; wMsgFilterMin, wMsgFilterMax, wRemoveMsg: LongWord): LongInt;
 external 'PeekMessageW@user32.dll stdcall';
@@ -157,18 +188,7 @@ end;
 procedure InstallVideoComponents;
 var
   ResultCode, Waited: Integer;
-  Comps: String;
 begin
-  // o que foi marcado na tela de tarefas
-  Comps := '';
-  if WizardIsTaskSelected('videocomponents') then
-    Comps := 'video';
-  if WizardIsTaskSelected('torrentcomponent') then
-  begin
-    if Comps <> '' then
-      Comps := Comps + ',';
-    Comps := Comps + 'torrent';
-  end;
   // Pasta de troca entre o instalador (administrador) e o Raio (usuário comum): liberada para os dois.
   CompDir := ExpandConstant('{commonappdata}\Raio\setup');
   CompFile := CompDir + '\componentes.txt';
@@ -182,7 +202,7 @@ begin
   SaveStringToFile(CompFile + '.alive', '1', False);
   WizardForm.StatusLabel.Caption := 'Baixando os componentes...';
   if not ExecAsOriginalUser(ExpandConstant('{app}\Raio.exe'),
-      '--install-components --components=' + Comps + ' "--progress-file=' + CompFile + '"', '', SW_SHOWNORMAL, ewNoWait, ResultCode) then
+      '--install-components --components=video,torrent "--progress-file=' + CompFile + '"', '', SW_SHOWNORMAL, ewNoWait, ResultCode) then
   begin
     MsgBox('Não foi possível iniciar o download dos componentes.' + #13#10 + #13#10 +
       'Depois da instalação, abra o Raio e use as Opções (abas Vídeo e Torrent).', mbInformation, MB_OK);
@@ -256,11 +276,10 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
   begin
-    if WizardIsTaskSelected('torrentcomponent') then
-      AllowAria2InFirewall;
+    AllowAria2InFirewall;
     if WizardIsTaskSelected('torrentassoc') then
       RegisterTorrent;
-    if (WizardIsTaskSelected('videocomponents') or WizardIsTaskSelected('torrentcomponent')) and (not WizardSilent) then
+    if not WizardSilent then
       InstallVideoComponents;
   end;
 end;
