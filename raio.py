@@ -1812,6 +1812,15 @@ class PixelIcons:
             box(5, 2, 13, 8, "#cfe0f7", "#3a6fb8")
             box(3, 5, 11, 11, "#cfe0f7", "#3a6fb8")
             box(1, 8, 9, 14, "#cfe0f7", "#3a6fb8")
+        elif kind == "torrent":      # círculo verde com seta para baixo
+            for y in range(16):
+                for x in range(16):
+                    if (x - 7.5) ** 2 + (y - 7.5) ** 2 <= 56:
+                        g[y][x] = "#2e9e44"
+            R(7, 3, 8, 9, w)
+            R(5, 8, 10, 8, w)
+            R(6, 9, 9, 9, w)
+            R(4, 11, 11, 12, w)
         else:   # "doc"
             page(w, "#7a7a7a")
             for y in (6, 8, 10, 12):
@@ -3270,6 +3279,31 @@ def fetch_magnet_metadata(magnet, cancel, tick=None, timeout=150):
 # ---------------------------------------------------------------------------
 #  O download
 # ---------------------------------------------------------------------------
+_PEER_CLIENTS = {"qB": "qBittorrent", "TR": "Transmission", "UT": "µTorrent", "UM": "µTorrent Mac",
+                 "BT": "BitTorrent", "LT": "libtorrent", "lt": "libTorrent", "DE": "Deluge", "AZ": "Vuze",
+                 "A2": "aria2", "BC": "BitComet", "TX": "Tixati", "BI": "BiglyBT"}
+
+
+def peer_client(peer_id):
+    """Nome do programa de um par, lido do identificador (formato -XX1234-) que ele envia."""
+    raw = urllib.parse.unquote(peer_id or "", encoding="latin-1")
+    code = raw[1:3] if raw.startswith("-") else raw[:2] if raw.startswith("A2-") else ""
+    return _PEER_CLIENTS.get(code, "Desconhecido")
+
+
+def peer_rows(peers, pieces):
+    """Resposta do aria2.getPeers -> linhas (ip, programa, % que o par tem, bytes/s que envia), quem envia mais primeiro."""
+    rows = []
+    for p in peers or []:
+        try:
+            have = bin(int(p.get("bitfield") or "0", 16)).count("1")
+            pct = min(100, have * 100 // pieces) if pieces else 0
+            rows.append((str(p.get("ip", "")), peer_client(p.get("peerId")), pct, int(p.get("downloadSpeed") or 0)))
+        except (TypeError, ValueError):
+            continue
+    return sorted(rows, key=lambda r: -r[3])
+
+
 class TorrentDownload(Download):
     """Torrent baixado pelo aria2. Aparece na lista como qualquer download (pausar, retomar, fila, limite de
     velocidade, categorias...). O .torrent fica guardado em TORRENT_DIR: é ele que permite retomar depois."""
@@ -3393,12 +3427,9 @@ class TorrentDownload(Download):
              # "falloc" no Windows sem administrador preenche o arquivo com zeros e trava o aria2 inteiro
              "file-allocation": "none",
              "bt-max-peers": str(tcfg["max_peers"]), "max-download-limit": f"{self._limit_kbps()}K"}
-        if tcfg["seed"]:
-            o["seed-ratio"] = str(tcfg["seed_ratio"])
-        else:
-            o["seed-time"] = "0"
-        if tcfg["upload_kbps"] > 0:
-            o["max-upload-limit"] = f"{tcfg['upload_kbps']}K"
+        # o Raio só baixa: não semeia e segura o envio no mínimo (no aria2, limite 0 significaria "sem limite")
+        o["seed-time"] = "0"
+        o["max-upload-limit"] = "1K"
         sel = self.selected_indexes()
         if len(sel) < sum(1 for f in t["files"] if not f.get("pad")):
             o["select-file"] = _ranges(sel)
@@ -3563,19 +3594,8 @@ class TorrentDownload(Download):
             if status == "complete" or st.get("seeder") == "true":
                 self._finish(st)
                 if status != "complete":
-                    self._seed(mgr, st)
+                    self._remove_from_aria2()      # terminou: sai do torrent em vez de continuar enviando
                 return
-
-    def _seed(self, mgr, st):
-        """Depois de concluir, continua semeando (se o usuário quiser) sem ocupar uma vaga da fila."""
-        self.seeding = True
-        self._apply(st)
-        while not self.stop.wait(2.0):
-            st = mgr.get_status(self.gid)
-            if st is None or st.get("status") in ("complete", "removed", "error"):
-                break
-            self._apply(st)
-        self.seeding, self.note = False, ""
 
     def _remove_from_aria2(self):
         gid, self.gid = self.gid, ""
@@ -3619,6 +3639,34 @@ def _assoc_cmd():
     return f'"{pw if os.path.exists(pw) else exe}" "{os.path.abspath(__file__)}" "%1"'
 
 
+def _assoc_refresh():
+    """Avisa o Explorer que as associações mudaram (ícones e duplo clique passam a valer na hora)."""
+    try:
+        import ctypes
+        ctypes.windll.shell32.SHChangeNotify(0x08000000, 0, None, None)
+    except Exception:
+        pass
+
+
+def other_default_app():
+    """True se o usuário já escolheu OUTRO programa para .torrent ou magnet: o Windows protege essa escolha e só o
+    próprio usuário pode trocá-la, em Aplicativos padrão."""
+    if not sys.platform.startswith("win"):
+        return False
+    import winreg
+    for path, ours in ((r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.torrent\UserChoice",
+                        "Raio.Torrent"),
+                       (r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\magnet\UserChoice",
+                        "Raio.Magnet")):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as k:
+                if winreg.QueryValueEx(k, "ProgId")[0] != ours:
+                    return True
+        except OSError:
+            pass
+    return False
+
+
 def torrent_assoc_set(on):
     """Registra (ou remove) o Raio como programa para links magnet e arquivos .torrent. Retorna uma mensagem de
     erro, ou "" se deu certo. O Windows ainda exige que o usuário escolha o Raio em Aplicativos padrão se outro
@@ -3649,6 +3697,12 @@ def torrent_assoc_set(on):
             put(r"Software\Raio\Capabilities\FileAssociations", ".torrent", "Raio.Torrent")
             put(r"Software\RegisteredApplications", "Raio", r"Software\Raio\Capabilities")
             put(r"Software\Classes\.torrent\OpenWithProgids", "Raio.Torrent", "")
+            # vale como padrão quando o usuário ainda não escolheu outro programa no Windows
+            put(r"Software\Classes\.torrent", "", "Raio.Torrent")
+            put(r"Software\Classes\magnet", "", "URL:magnet")
+            put(r"Software\Classes\magnet", "URL Protocol", "")
+            put(r"Software\Classes\magnet\shell\open\command", "", cmd)
+            _assoc_refresh()
         else:
             def kill(path):
                 try:
@@ -3664,8 +3718,23 @@ def torrent_assoc_set(on):
                     winreg.DeleteKey(root, path)
                 except OSError:
                     pass
+            def value(path, name=""):
+                try:
+                    with winreg.OpenKey(root, path) as k:
+                        return winreg.QueryValueEx(k, name)[0]
+                except OSError:
+                    return None
+
+            # só desfaz o padrão se ele ainda for o do Raio
+            ours = value(r"Software\Classes\Raio.Magnet\shell\open\command")
+            if ours and value(r"Software\Classes\magnet\shell\open\command") == ours:
+                kill(r"Software\Classes\magnet")
+            if value(r"Software\Classes\.torrent") == "Raio.Torrent":
+                with winreg.OpenKey(root, r"Software\Classes\.torrent", 0, winreg.KEY_WRITE) as k:
+                    winreg.DeleteValue(k, "")
             for p in ASSOC_KEYS:
                 kill(p)
+            _assoc_refresh()
             try:                                  # a chave-mãe só some se ficou vazia (nunca apaga o que não é nosso)
                 with winreg.OpenKey(root, r"Software\Raio", 0, winreg.KEY_READ) as k:
                     nsub, nval, _t = winreg.QueryInfoKey(k)
@@ -4625,6 +4694,9 @@ class ProgressDialog:
         if qr is not None:
             qr.grid(row=2, column=1, rowspan=5, sticky="e")
 
+        self.peers_tbl = None
+        if isinstance(d, TorrentDownload):
+            self.build_peers_tab()
         ui = app.settings["progress_ui"]
         if ui["speed_tab"]:
             self.build_speed_tab()
@@ -4663,6 +4735,53 @@ class ProgressDialog:
             self.toggle_details()
         self.refresh()
         center_front(win, offset=26 * (len(app.progress) % 6))
+
+    # ---------- aba "Pares" (só torrent) ----------
+    def build_peers_tab(self):
+        t = self.peers_tab = ttk.Frame(self.nb, padding=6)
+        self.nb.add(t, text="Pares")
+        self.peers_info, self.peers_data, self.peers_busy, self.peers_t = tk.StringVar(), None, False, 0.0
+        ttk.Label(t, textvariable=self.peers_info).pack(anchor="w", pady=(0, 4))
+        tf = ttk.Frame(t)
+        tf.pack(fill="both", expand=True)
+        tbl = self.peers_tbl = ttk.Treeview(tf, columns=("ip", "app", "pct", "vel"), show="headings", height=8)
+        for c, title, w in (("ip", "IP", 160), ("app", "Programa", 140), ("pct", "%", 60), ("vel", "Recebendo", 120)):
+            tbl.heading(c, text=title)
+            tbl.column(c, width=w, anchor="w")
+        sb = ttk.Scrollbar(tf, orient="vertical", command=tbl.yview)
+        tbl.configure(yscrollcommand=sb.set)
+        tbl.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+    def fetch_peers(self, gid):
+        """Roda fora da janela: uma resposta lenta do aria2 não pode travar a interface."""
+        try:
+            st = ARIA2.call("aria2.tellStatus", gid, ["numPieces"], timeout=5)
+            peers = ARIA2.call("aria2.getPeers", gid, timeout=5)
+            self.peers_data = peer_rows(peers, int(st.get("numPieces") or 0))
+        except Exception:
+            self.peers_data = []
+        finally:
+            self.peers_busy = False
+
+    def refresh_peers(self):
+        if self.peers_tbl is None or self.nb.select() != str(self.peers_tab):
+            return
+        d, now = self.d, time.monotonic()
+        gid = getattr(d, "gid", "")
+        if d.status != "Baixando" or not gid or not ARIA2.running():
+            self.peers_data = []
+        elif not self.peers_busy and now - self.peers_t >= 2:
+            self.peers_busy, self.peers_t = True, now
+            threading.Thread(target=self.fetch_peers, args=(gid,), daemon=True).start()
+        rows = self.peers_data
+        if rows is None:
+            return
+        self.peers_data = None
+        self.peers_info.set(f"{sum(1 for r in rows if r[3] > 0)} enviando para você, {len(rows)} conectado(s)")
+        self.peers_tbl.delete(*self.peers_tbl.get_children())
+        for ip, name, pct, vel in rows:
+            self.peers_tbl.insert("", "end", values=(ip, name, f"{pct}%", pt(fmt_size(vel)) + "/s" if vel else ""))
 
     # ---------- aba "Limitar velocidade" ----------
     def build_speed_tab(self):
@@ -4854,6 +4973,7 @@ class ProgressDialog:
                     self.tbl.item(iid, values=vals)
                 else:
                     self.tbl.insert("", "end", iid=iid, values=vals)
+        self.refresh_peers()
         self.job = self.win.after(300, self.refresh)
 
 
@@ -7183,8 +7303,7 @@ class OptionsDialog:
         tc = self.app.settings["torrent"]
         t = ttk.Frame(nb, padding=12)
         nb.add(t, text="Torrent")
-        self.tr_on, self.tr_seed = tk.BooleanVar(value=tc["enabled"]), tk.BooleanVar(value=tc["seed"])
-        self.tr_ratio, self.tr_up = tk.StringVar(value=str(tc["seed_ratio"])), tk.StringVar(value=str(tc["upload_kbps"]))
+        self.tr_on = tk.BooleanVar(value=tc["enabled"])
         self.tr_peers, self.tr_engine = tk.StringVar(value=str(tc["max_peers"])), tk.StringVar()
         self.tr_assoc0 = torrent_assoc_get()
         self.tr_assoc = tk.BooleanVar(value=self.tr_assoc0)
@@ -7202,16 +7321,14 @@ class OptionsDialog:
         ttk.Button(lf, text="Instalar o aria2", command=self.install_aria2).pack(side="right")
         self.refresh_engine_label()
 
-        lf2 = ttk.LabelFrame(t, text="Compartilhamento", padding=8)
+        lf2 = ttk.LabelFrame(t, text="Conexões", padding=8)
         lf2.pack(fill="x", pady=(10, 0))
-        ttk.Checkbutton(lf2, text="Continuar compartilhando (semear) depois de baixar", variable=self.tr_seed).pack(anchor="w")
-        for text, var in (("Parar de semear ao chegar na razão (enviado ÷ baixado):", self.tr_ratio),
-                          ("Limite de envio em KB/s (0 = sem limite):", self.tr_up),
-                          ("Máximo de conexões por torrent:", self.tr_peers)):
-            r = ttk.Frame(lf2)
-            r.pack(fill="x", pady=(4, 0))
-            ttk.Label(r, text=text).pack(side="left")
-            ttk.Entry(r, textvariable=var, width=8).pack(side="left", padx=6)
+        r = ttk.Frame(lf2)
+        r.pack(fill="x")
+        ttk.Label(r, text="Máximo de conexões por torrent:").pack(side="left")
+        ttk.Entry(r, textvariable=self.tr_peers, width=8).pack(side="left", padx=6)
+        ttk.Label(lf2, foreground="#555555", text="O Raio só baixa: não compartilha os arquivos depois de concluir."
+                  ).pack(anchor="w", pady=(4, 0))
 
         lf3 = ttk.LabelFrame(t, text="Windows", padding=8)
         lf3.pack(fill="x", pady=(10, 0))
@@ -7327,13 +7444,11 @@ class OptionsDialog:
 
         # torrent
         tc = s["torrent"]
-        tc["enabled"], tc["seed"] = bool(self.tr_on.get()), bool(self.tr_seed.get())
-        for key, var, lo, hi, cast in (("seed_ratio", self.tr_ratio, 0.1, 100.0, float), ("upload_kbps", self.tr_up, 0, 1000000, int),
-                                       ("max_peers", self.tr_peers, 5, 500, int)):
-            try:
-                tc[key] = max(lo, min(hi, cast(var.get().replace(",", ".").strip())))
-            except ValueError:
-                var.set(str(tc[key]))
+        tc["enabled"] = bool(self.tr_on.get())
+        try:
+            tc["max_peers"] = max(5, min(500, int(self.tr_peers.get().strip())))
+        except ValueError:
+            self.tr_peers.set(str(tc["max_peers"]))
         want = bool(self.tr_assoc.get())
         if want != self.tr_assoc0:
             err = torrent_assoc_set(want)
@@ -8123,7 +8238,8 @@ class App:
             name, vals = self.row_for(d)
             if self._rows.get(iid) != (name, vals):
                 self._rows[iid] = (name, vals)
-                self.tree.item(iid, text=name, values=vals, image=(SHELL_ICONS.small(name) or self.icons.get(kind_for(name))))
+                self.tree.item(iid, text=name, values=vals, image=(self.icons.get("torrent") if isinstance(d, TorrentDownload)
+                                       else SHELL_ICONS.small(name) or self.icons.get(kind_for(name))))
 
     # ---------- estado dos botões e menus ----------
     def selected(self):
@@ -9843,6 +9959,15 @@ def install_extension_cli():
 if __name__ == "__main__":
     if "--install-extension" in sys.argv:
         install_extension_cli()
+        sys.exit(0)
+    if "--register-torrent" in sys.argv:     # chamado pelo instalador; código 2 = falta escolher no Windows
+        err = torrent_assoc_set(True)
+        if err:
+            log(f"Associação de torrent: {err}")
+            sys.exit(1)
+        sys.exit(2 if other_default_app() else 0)
+    if "--unregister-torrent" in sys.argv:   # chamado pelo desinstalador
+        torrent_assoc_set(False)
         sys.exit(0)
     if "--install-components" in sys.argv:   # antes do "já está rodando": o instalador pode rodar com o Raio aberto
         install_components_cli()
