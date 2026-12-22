@@ -2623,6 +2623,8 @@ class Download:
                 self.probed = True
                 self.dlog(f"verificado: {fmt_size(size, 2) if size else 'tamanho desconhecido'}, "
                           f"retomada={'sim' if resumable else 'não'}")
+            # a janela de informação (ou uma lista salva) pode trazer "sem tamanho" como None: aqui 0 = desconhecido
+            self.size = self.size or 0
             if not self.path:
                 self.path = unique_path(self.folder, self.name)
             self._pick_part()
