@@ -3385,13 +3385,13 @@ class TorrentDownload(Download):
 
     def _options(self, s):
         t, tcfg = self.torrent, s["torrent"]
-        fs = (volume_fs(self.folder) or "").lower()
         have_data = any(os.path.exists(p) for p in self.content_paths())
         no_control = not os.path.exists(os.path.join(self.folder, t.get("name", "") + ".aria2"))
         # "check-integrity" recalcula o hash de tudo que já está no disco: só vale a pena quando há arquivos mas o
         # arquivo de controle do aria2 se perdeu (senão toda retomada de um torrent grande levaria minutos)
         o = {"dir": self.folder, "check-integrity": "true" if (have_data and no_control) else "false", "pause": "false",
-             "file-allocation": "none" if fs in ("exfat", "fat32", "fat") else "falloc",
+             # "falloc" no Windows sem administrador preenche o arquivo com zeros e trava o aria2 inteiro
+             "file-allocation": "none",
              "bt-max-peers": str(tcfg["max_peers"]), "max-download-limit": f"{self._limit_kbps()}K"}
         if tcfg["seed"]:
             o["seed-ratio"] = str(tcfg["seed_ratio"])
@@ -3404,6 +3404,27 @@ class TorrentDownload(Download):
             o["select-file"] = _ranges(sel)
         return o
 
+    def _prepare_sparse(self):
+        """No NTFS, cria vazios e "esparsos" os arquivos escolhidos que ainda não existem. O torrent grava pedaços
+        em qualquer ponto do arquivo e, sem isso, o Windows preenche com zeros tudo o que vem antes, travando o aria2
+        (mesmo motivo do _set_sparse nos downloads comuns)."""
+        if not sys.platform.startswith("win"):
+            return
+        base = os.path.abspath(self.folder)
+        for i in self.selected_indexes():
+            t = self.torrent
+            f = t["files"][i - 1]
+            rel = f["path"] if t.get("multi") is False else t.get("name", "") + "/" + f["path"]
+            p = os.path.abspath(os.path.join(base, *rel.split("/")))
+            if os.path.commonpath([p, base]) != base or p == base or os.path.exists(p):
+                continue
+            try:
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p, "xb") as out:
+                    _set_sparse(out)
+            except OSError as ex:
+                log(f"Torrent: não foi possível preparar um arquivo: {ex}")
+
     def _add(self, mgr, s):
         path = self.torrent.get("file", "")
         if not path or not os.path.isfile(path):
@@ -3411,6 +3432,7 @@ class TorrentDownload(Download):
         with open(path, "rb") as f:
             b64 = base64.b64encode(f.read()).decode()
         self._last_lim = self._limit_kbps()
+        self._prepare_sparse()
         return mgr.call("aria2.addTorrent", b64, [], self._options(s))
 
     def _ensure(self, mgr, s):
