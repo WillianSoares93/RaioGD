@@ -38,7 +38,7 @@ Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortugue
 Name: "desktopicon"; Description: "Criar atalho na área de trabalho"
 Name: "autostart"; Description: "Iniciar o Raio junto com o Windows"
 Name: "videocomponents"; Description: "Baixar os componentes para baixar vídeos de sites (yt-dlp, Deno e ffmpeg - cerca de 250 MB, precisa de internet)"
-Name: "torrentcomponent"; Description: "Baixar o componente para torrents e links magnet (aria2 - cerca de 6 MB, precisa de internet)"
+Name: "torrentcomponent"; Description: "Baixar o componente para torrents e links magnet (aria2 - cerca de 6 MB, precisa de internet) e liberá-lo no firewall em redes privadas"
 
 [Files]
 Source: "dist\Raio.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -208,10 +208,37 @@ begin
       'Detalhes no arquivo raio.log, na pasta .raio do seu usuário.', mbInformation, MB_OK);
 end;
 
+// ===== Firewall: cria as regras do aria2 antes da primeira execução, para o Windows não abrir o aviso =====
+// Rede privada/domínio: aceita conexões de outros participantes do torrent. Rede pública: bloqueia as conexões de
+// entrada, sem perguntar (o download continua funcionando pelas conexões que o próprio aria2 abre).
+procedure Netsh(Params: String);
+var
+  ResultCode: Integer;
+begin
+  if not Exec(ExpandConstant('{sys}\netsh.exe'), 'advfirewall firewall ' + Params, '', SW_HIDE,
+      ewWaitUntilTerminated, ResultCode) then
+    Log('Firewall: não foi possível executar o netsh')
+  else
+    Log('Firewall: netsh ' + Params + ' -> ' + IntToStr(ResultCode));
+end;
+
+procedure AllowAria2InFirewall;
+var
+  Prog: String;
+begin
+  Prog := 'program="' + ExpandConstant('{%USERPROFILE}') + '\.raio\bin\aria2c.exe"';
+  // tira regras anteriores deste programa (inclusive um bloqueio criado ao cancelar o aviso do Windows)
+  Netsh('delete rule name=all ' + Prog);
+  Netsh('add rule name="Raio (aria2)" dir=in action=allow enable=yes profile=private,domain ' + Prog);
+  Netsh('add rule name="Raio (aria2)" dir=in action=block enable=yes profile=public ' + Prog);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
   begin
+    if WizardIsTaskSelected('torrentcomponent') then
+      AllowAria2InFirewall;
     if (WizardIsTaskSelected('videocomponents') or WizardIsTaskSelected('torrentcomponent')) and (not WizardSilent) then
       InstallVideoComponents;
   end;
@@ -229,6 +256,7 @@ begin
   begin
     Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM Raio.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Sleep(800);
+    Netsh('delete rule name="Raio (aria2)"');
     DelTree(ExpandConstant('{%USERPROFILE}') + '\.raio\bin', True, True, True);
     DelTree(ExpandConstant('{%USERPROFILE}') + '\.pydm\bin', True, True, True);   // nome antigo da pasta
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Raio');
