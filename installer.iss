@@ -37,6 +37,7 @@ Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortugue
 [Tasks]
 Name: "desktopicon"; Description: "Criar atalho na área de trabalho"
 Name: "autostart"; Description: "Iniciar o Raio junto com o Windows"
+Name: "torrentassoc"; Description: "Usar o Raio para abrir arquivos .torrent e links magnet"
 Name: "videocomponents"; Description: "Baixar os componentes para baixar vídeos de sites (yt-dlp, Deno e ffmpeg - cerca de 250 MB, precisa de internet)"
 Name: "torrentcomponent"; Description: "Baixar o componente para torrents e links magnet (aria2 - cerca de 6 MB, precisa de internet) e liberá-lo no firewall em redes privadas"
 
@@ -233,12 +234,32 @@ begin
   Netsh('add rule name="Raio (aria2)" dir=in action=block enable=yes profile=public ' + Prog);
 end;
 
+// ===== Raio como programa de .torrent e magnet (grava no registro do usuário que abriu o instalador) =====
+procedure RegisterTorrent;
+var
+  ResultCode, Ignored: Integer;
+begin
+  if not ExecAsOriginalUser(ExpandConstant('{app}\Raio.exe'), '--register-torrent', '', SW_HIDE,
+      ewWaitUntilTerminated, ResultCode) then
+    Exit;
+  // 2 = outro programa já foi escolhido no Windows, e só o usuário pode trocar
+  if (ResultCode = 2) and (not WizardSilent) then
+  begin
+    MsgBox('Outro programa já é o padrão para torrents neste computador, e o Windows só deixa você trocar.' +
+      #13#10 + #13#10 + 'Na tela que vai abrir, escolha o Raio para o tipo .torrent e para o protocolo MAGNET.',
+      mbInformation, MB_OK);
+    ShellExecAsOriginalUser('open', 'ms-settings:defaultapps', '', '', SW_SHOWNORMAL, ewNoWait, Ignored);
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
   begin
     if WizardIsTaskSelected('torrentcomponent') then
       AllowAria2InFirewall;
+    if WizardIsTaskSelected('torrentassoc') then
+      RegisterTorrent;
     if (WizardIsTaskSelected('videocomponents') or WizardIsTaskSelected('torrentcomponent')) and (not WizardSilent) then
       InstallVideoComponents;
   end;
@@ -256,6 +277,7 @@ begin
   begin
     Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM Raio.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Sleep(800);
+    Exec(ExpandConstant('{app}\Raio.exe'), '--unregister-torrent', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Netsh('delete rule name="Raio (aria2)"');
     DelTree(ExpandConstant('{%USERPROFILE}') + '\.raio\bin', True, True, True);
     DelTree(ExpandConstant('{%USERPROFILE}') + '\.pydm\bin', True, True, True);   // nome antigo da pasta
