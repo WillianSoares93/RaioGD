@@ -5747,7 +5747,7 @@ class ComponentInstaller:
         self.app, self.names, self.on_done = app, list(names), on_done
         self.q, self.cancel_flag = queue.Queue(), threading.Event()
         win = self.win = tk.Toplevel(app.root)
-        win.title("Instalando o motor de torrent" if list(names) == ["aria2"] else "Instalando componentes de vídeo")
+        win.title("Instalando o motor de torrent" if list(names) == ["aria2"] else "Instalando componentes")
         # uma janela "transient" de um pai escondido (bandeja ou modo --install-components) também some
         if app.root.winfo_viewable():
             win.transient(app.root)
@@ -5959,7 +5959,7 @@ class ComponentInstaller:
                     if ev[1]:
                         messagebox.showinfo("Raio", "aria2 instalado.\nO Raio já pode baixar torrents."
                                             if self.names == ["aria2"] else
-                                            "Componentes instalados.\nOs botões de vídeo já podem baixar.",
+                                            "Componentes instalados.",
                                             parent=self.app.root)
                     elif ev[2] != "cancelado":
                         messagebox.showerror("Raio", f"Não foi possível instalar:\n{ev[2][:300]}", parent=self.app.root)
@@ -9723,9 +9723,9 @@ def install_components_headless(names, progress_path, stale_after=15):
             result = (ev[1], ev[2])
             break
     if result[0]:
-        _progress_write(progress_path, 100, "Componentes de vídeo instalados.")
+        _progress_write(progress_path, 100, "Componentes instalados.")
     else:
-        _progress_write(progress_path, 0, "Componentes de vídeo não instalados (" + (result[1] or "erro")[:120] + ").")
+        _progress_write(progress_path, 0, "Componentes não instalados (" + (result[1] or "erro")[:120] + ").")
     log(f"--install-components (sem janela): {'concluído' if result[0] else 'falhou: ' + str(result[1])}")
     return bool(result[0])
 
@@ -9740,7 +9740,7 @@ def install_components_cli():
         import traceback
         log("--install-components: erro inesperado:\n" + traceback.format_exc())
         if pf:
-            _progress_write(pf, 0, "Componentes de vídeo não instalados (erro inesperado; veja o raio.log).")
+            _progress_write(pf, 0, "Componentes não instalados (erro inesperado; veja o raio.log).")
     finally:
         if pf:
             try:
@@ -9760,12 +9760,16 @@ def _install_components_cli(pf=""):
     from types import SimpleNamespace
     if pf:      # primeiro sinal: o instalador vê que o Raio iniciou e que a pasta de troca funciona
         log(f"--install-components: arquivo de progresso {pf} (sinal do instalador: {os.path.exists(pf + '.alive')})")
-        _progress_write(pf, 0, "Preparando o download dos componentes de vídeo...")
-    missing = [n for n, p in media_tools_named(load_cfg()).items() if not p]
+        _progress_write(pf, 0, "Preparando o download dos componentes...")
+    # o instalador diz o que o usuário marcou: --components=video,torrent (sem o parâmetro: só vídeo, como antes)
+    wanted = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--components=")), "video").split(",")
+    missing = [n for n, p in media_tools_named(load_cfg()).items() if not p] if "video" in wanted else []
+    if "torrent" in wanted and not find_tool("aria2c"):
+        missing.append("aria2")
     if not missing:
         log("--install-components: todos os componentes já estavam instalados")
         if pf:
-            _progress_write(pf, 100, "Componentes de vídeo já instalados.")
+            _progress_write(pf, 100, "Componentes já instalados.")
         return
     if pf:
         # o instalador começa a regravar "<arquivo>.alive" bem antes de chamar o Raio; se não houver sinal dele em
