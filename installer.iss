@@ -38,6 +38,7 @@ Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortugue
 Name: "desktopicon"; Description: "Criar atalho na área de trabalho"
 Name: "autostart"; Description: "Iniciar o Raio junto com o Windows"
 Name: "videocomponents"; Description: "Baixar os componentes para baixar vídeos de sites (yt-dlp, Deno e ffmpeg - cerca de 250 MB, precisa de internet)"
+Name: "torrentcomponent"; Description: "Baixar o componente para torrents e links magnet (aria2 - cerca de 6 MB, precisa de internet)"
 
 [Files]
 Source: "dist\Raio.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -155,7 +156,18 @@ end;
 procedure InstallVideoComponents;
 var
   ResultCode, Waited: Integer;
+  Comps: String;
 begin
+  // o que foi marcado na tela de tarefas
+  Comps := '';
+  if WizardIsTaskSelected('videocomponents') then
+    Comps := 'video';
+  if WizardIsTaskSelected('torrentcomponent') then
+  begin
+    if Comps <> '' then
+      Comps := Comps + ',';
+    Comps := Comps + 'torrent';
+  end;
   // Pasta de troca entre o instalador (administrador) e o Raio (usuário comum): liberada para os dois.
   CompDir := ExpandConstant('{commonappdata}\Raio\setup');
   CompFile := CompDir + '\componentes.txt';
@@ -167,12 +179,12 @@ begin
   DeleteFile(CompFile);
   DeleteFile(CompFile + '.done');
   SaveStringToFile(CompFile + '.alive', '1', False);
-  WizardForm.StatusLabel.Caption := 'Baixando os componentes de vídeo...';
+  WizardForm.StatusLabel.Caption := 'Baixando os componentes...';
   if not ExecAsOriginalUser(ExpandConstant('{app}\Raio.exe'),
-      '--install-components "--progress-file=' + CompFile + '"', '', SW_SHOWNORMAL, ewNoWait, ResultCode) then
+      '--install-components --components=' + Comps + ' "--progress-file=' + CompFile + '"', '', SW_SHOWNORMAL, ewNoWait, ResultCode) then
   begin
-    MsgBox('Não foi possível iniciar o download dos componentes de vídeo.' + #13#10 + #13#10 +
-      'Depois da instalação, abra o Raio e use Opções > Instalar / completar componentes.', mbInformation, MB_OK);
+    MsgBox('Não foi possível iniciar o download dos componentes.' + #13#10 + #13#10 +
+      'Depois da instalação, abra o Raio e use as Opções (abas Vídeo e Torrent).', mbInformation, MB_OK);
     Exit;
   end;
   Waited := 0;
@@ -191,8 +203,8 @@ begin
   ShowCompProgress;
   DelTree(CompDir, True, True, True);
   if CompLastPct <> 100 then
-    MsgBox('Os componentes de vídeo não foram instalados agora.' + #13#10 + #13#10 +
-      'Você pode instalá-los depois: abra o Raio e use Opções > Instalar / completar componentes.' + #13#10 + #13#10 +
+    MsgBox('Os componentes não foram instalados agora.' + #13#10 + #13#10 +
+      'Você pode instalá-los depois: abra o Raio e use as Opções (abas Vídeo e Torrent).' + #13#10 + #13#10 +
       'Detalhes no arquivo raio.log, na pasta .raio do seu usuário.', mbInformation, MB_OK);
 end;
 
@@ -200,7 +212,7 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
   begin
-    if WizardIsTaskSelected('videocomponents') and (not WizardSilent) then
+    if (WizardIsTaskSelected('videocomponents') or WizardIsTaskSelected('torrentcomponent')) and (not WizardSilent) then
       InstallVideoComponents;
   end;
 end;
