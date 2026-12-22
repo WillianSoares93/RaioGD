@@ -239,6 +239,7 @@ class CffiResponse:
     def __init__(self, resp):
         self._r, self.status, self.headers = resp, resp.status_code, resp.headers
         self._it, self._buf = None, b""
+        self.session = None          # sessão do curl_cffi, fechada junto com a resposta
 
     def geturl(self):
         return str(self._r.url)
@@ -269,12 +270,52 @@ class CffiResponse:
             self._r.close()
         except Exception:
             pass
+        if self.session is not None:
+            try:
+                self.session.close()
+            except Exception:
+                pass
 
     def __enter__(self):
         return self
 
     def __exit__(self, *a):
         self.close()
+
+
+def redirect_headers(headers, old_url, new_url):
+    """Cabeçalhos que podem acompanhar um redirecionamento. Credenciais não vão para outro servidor:
+    Authorization e X-... (tokens, chaves de API) só seguem no mesmo host; o Cookie segue também para um subdomínio
+    (exemplo.com -> arquivos.exemplo.com). Nada disso segue de https para http."""
+    a, b = urllib.parse.urlparse(old_url), urllib.parse.urlparse(new_url)
+    old, new = (a.hostname or "").lower(), (b.hostname or "").lower()
+    downgrade = a.scheme == "https" and b.scheme != "https"
+    same = old == new and not downgrade
+    base = old[4:] if old.startswith("www.") else old
+    keep_cookie = not downgrade and (same or new == base or new.endswith("." + base))
+    out = {}
+    for k, v in headers.items():
+        n = k.lower()
+        if n == "cookie" and not keep_cookie:
+            continue
+        if (n in ("authorization", "proxy-authorization") or n.startswith("x-")) and not same:
+            continue
+        out[k] = v
+    return out
+
+
+class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, request, fp, code, msg, headers, newurl):
+        new = super().redirect_request(request, fp, code, msg, headers, newurl)
+        if new is not None:
+            new.headers = redirect_headers(new.headers, request.full_url, new.full_url)
+        return new
+
+
+def safe_urlopen(request, timeout=20):
+    """urlopen que não repassa credenciais para outro servidor ao seguir um redirecionamento."""
+    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=SSL_CTX), _SafeRedirect())
+    return opener.open(request, timeout=timeout)
 
 
 def cffi_open(request, timeout=20):
@@ -289,10 +330,27 @@ def cffi_open(request, timeout=20):
         same = a == b
         site = a.split(".")[-2:] == b.split(".")[-2:]
         hdrs["Sec-Fetch-Site"] = "same-origin" if same else ("same-site" if site else "cross-site")
+    # os redirecionamentos são seguidos aqui (e não pelo curl) para filtrar as credenciais a cada salto; a sessão
+    # mantém os cookies que o próprio servidor definir no caminho
+    session = cffi_requests.Session()
+    url = request.full_url
     try:
-        resp = cffi_requests.get(request.full_url, headers=hdrs, impersonate="chrome", stream=True,
-                                 timeout=timeout, allow_redirects=True)
+        for _ in range(11):
+            resp = session.get(url, headers=hdrs, impersonate="chrome", stream=True,
+                               timeout=timeout, allow_redirects=False)
+            location = resp.headers.get("Location")
+            if resp.status_code not in (301, 302, 303, 307, 308) or not location:
+                break
+            resp.close()
+            new_url = urllib.parse.urljoin(url, location)
+            if urllib.parse.urlparse(new_url).scheme not in ("http", "https"):
+                raise ValueError("redirecionamento para um endereço não suportado")
+            hdrs, url = redirect_headers(hdrs, url, new_url), new_url
+        else:
+            resp.close()
+            raise ValueError("redirecionamentos demais")
     except Exception as ex:
+        session.close()
         raise urllib.error.URLError(f"{type(ex).__name__}: {ex}") from ex
     if resp.status_code >= 400:
         body = b""
@@ -305,12 +363,15 @@ def cffi_open(request, timeout=20):
             pass
         finally:
             resp.close()
+            session.close()
         try:
             reason = http.HTTPStatus(resp.status_code).phrase
         except ValueError:
             reason = "Error"
         raise urllib.error.HTTPError(request.full_url, resp.status_code, reason, resp.headers, io.BytesIO(body))
-    return CffiResponse(resp)
+    out = CffiResponse(resp)
+    out.session = session
+    return out
 
 
 def http_open(request, timeout=20):
@@ -318,7 +379,7 @@ def http_open(request, timeout=20):
     if cffi_requests and host in CFFI_HOSTS:
         return cffi_open(request, timeout)
     try:
-        return urllib.request.urlopen(request, timeout=timeout, context=SSL_CTX)
+        return safe_urlopen(request, timeout)
     except urllib.error.HTTPError as ex:
         if not (cffi_requests and is_cloudflare_block(ex)):
             raise
@@ -1595,7 +1656,7 @@ def ai_classify(ai, name, url, entries, size, cats):
         headers = {"content-type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01"}
     req_ = urllib.request.Request(endpoint, data=json.dumps(payload).encode("utf-8"), method="POST", headers=headers)
     try:
-        with urllib.request.urlopen(req_, timeout=25) as r:
+        with safe_urlopen(req_, 25) as r:
             data = json.loads(r.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as ex:
         # 400/401/403/404 = chave, modelo ou saldo errados (o Gemini usa 400 para chave inválida): não adianta repetir
@@ -7647,6 +7708,9 @@ class App:
         self._rows = {}      # cache das linhas da lista (só atualiza o que mudou)
         self.filter_key = "all"
         self.load()
+        if self.db_warning:
+            root.after(800, lambda: messagebox.showwarning(
+                "Raio", f"{self.db_warning}\n\nDetalhes em raio.log, na pasta:\n{APP_DIR}", parent=root))
         self.icons = PixelIcons(root)
         self.conns_var = tk.IntVar(value=self.settings["conns"])
         self.clip_var = tk.BooleanVar(value=self.settings["monitor_clipboard"])
@@ -8109,22 +8173,81 @@ class App:
         return "break"
 
     # ---------- persistência ----------
-    def load(self):
+    @staticmethod
+    def _read_db(path):
+        """Lê um arquivo da lista. Retorna os registros; levanta OSError/ValueError se não der para usar."""
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, list):
+            raise ValueError("a lista não está no formato esperado")
+        return data
+
+    @staticmethod
+    def _keep_copy(path):
+        """Guarda uma cópia do arquivo com problema antes que ele seja regravado. False = não conseguiu."""
         try:
-            with open(DB, encoding="utf-8") as f:
-                self.items = [(TorrentDownload if d.get("torrent") else MediaDownload if d.get("media") else Download).from_dict(d) for d in json.load(f)]
-        except Exception:
-            self.items = []
+            shutil.copy2(path, f"{path}.corrompido-{datetime.now():%Y%m%d-%H%M%S}")
+            return True
+        except OSError as ex:
+            log(f"Lista: não foi possível copiar {path}: {ex}")
+            return False
+
+    def load(self):
+        """Carrega a lista; se o arquivo principal estiver danificado, usa a cópia anterior (.bak). Um arquivo que
+        não pôde ser lido nunca é sobrescrito sem antes ser copiado."""
+        self.items, self.db_locked, self.db_warning = [], False, ""
+        data = None
+        for path in (DB, DB + ".bak"):
+            if not os.path.exists(path):
+                continue
+            try:
+                data = self._read_db(path)
+            except (OSError, ValueError) as ex:
+                log(f"Lista: {path} não pôde ser lido: {ex!r}")
+                if not self._keep_copy(path):
+                    self.db_locked = True      # sem cópia: não grava por cima nesta sessão
+                self.db_warning = "A lista de downloads estava danificada ou não pôde ser lida."
+                continue
+            if path != DB:
+                self.db_warning = "A lista de downloads foi recuperada da cópia anterior."
+            break
+        bad = 0
+        for d in data or []:
+            try:       # um registro defeituoso não derruba os outros
+                cls = TorrentDownload if d.get("torrent") else MediaDownload if d.get("media") else Download
+                self.items.append(cls.from_dict(d))
+            except Exception as ex:
+                bad += 1
+                log(f"Lista: registro ignorado: {ex!r}")
+        if bad:
+            if not self._keep_copy(DB if os.path.exists(DB) else DB + ".bak"):
+                self.db_locked = True
+            self.db_warning = f"{bad} item(ns) da lista de downloads não puderam ser carregados."
         for d in self.items:   # itens de versões antigas não tinham categoria
             if not d.category:
                 d.category = category_for(d.name or guess_name(d.url), self.settings["categories"])
 
     def save(self):
+        """Gravação atômica: escreve em um temporário e só então troca, mantendo a versão anterior em .bak."""
+        if self.db_locked:
+            return
+        tmp = DB + ".tmp"
         try:
-            with open(DB, "w", encoding="utf-8") as f:
-                json.dump([d.to_dict() for d in self.items], f)
-        except Exception:
-            pass
+            text = json.dumps([d.to_dict() for d in self.items])
+            os.makedirs(APP_DIR, exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(text)
+                f.flush()
+                os.fsync(f.fileno())
+            if os.path.exists(DB):
+                try:        # só um arquivo íntegro vira cópia de segurança
+                    self._read_db(DB)
+                    os.replace(DB, DB + ".bak")
+                except ValueError:
+                    pass
+            os.replace(tmp, DB)
+        except Exception as ex:
+            log(f"Lista: não foi possível salvar: {ex!r}")
 
     # ---------- ações ----------
     def add(self, url, folder, conns, headers=None, **info):
