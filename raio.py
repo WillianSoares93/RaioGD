@@ -27,6 +27,7 @@ encerra o programa, como antes.
 import os, re, json, time, threading, subprocess, sys, queue, copy, math, shutil, fnmatch, hashlib, glob, shlex, uuid
 import base64, io, http
 import unicodedata, posixpath, tarfile, lzma, zipfile, struct
+import secrets, socket
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -88,7 +89,7 @@ DEFAULT_CATEGORIES = {
 # ---- padrões das novas opções (inspirados no IDM) ----
 DEFAULT_CAPTURE_EXTS = ("3GP 7Z AAC ACE AIF APK ARJ ASF AVI BIN BZ2 EXE GZ GZIP IMG ISO LZH M4A M4V MKV MOV "
                         "MP3 MP4 MPA MPE MPEG MPG MSI MSU OGG OGV PDF PLJ PPS PPT QT R0* R1* RA RAR RM RMVB "
-                        "SEA SIT SITX TAR TIF TIFF WAV WMA WMV Z ZIP").split()
+                        "SEA SIT SITX TAR TIF TIFF TORRENT WAV WMA WMV Z ZIP").split()
 DEFAULT_EXCLUDE_SITES = ["*.update.microsoft.com", "download.windowsupdate.com", "*.download.windowsupdate.com",
                          "siteseal.thawte.com", "ecom.cimetz.com", "*.voice2page.com"]
 # Ordem = ordem de detecção pelo User-Agent (Edge e Opera também têm "Chrome/" no UA, então vêm antes dele)
@@ -118,6 +119,7 @@ COMPONENT_URLS = {
     "yt-dlp": "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
     "deno": "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip",
     "ffmpeg": "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+    "aria2": "https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-win-64bit-build1.zip",
 }
 # formatos de áudio do painel: codec/qualidade do yt-dlp (-x --audio-format/--audio-quality) e kbps p/ estimar o tamanho
 AUDIO_PRESETS = {
@@ -459,7 +461,8 @@ def load_cfg():
          "show_start": True, "start_queue_only": False, "show_final_later": True, "show_final_batch": True,
          "dup_action": "ask", "manual_ua": UA, "progress_ui": dict(DEFAULT_PROGRESS_UI),
          "antivirus": dict(DEFAULT_AV), "video": copy.deepcopy(DEFAULT_VIDEO),
-         "smart": copy.deepcopy(SMART_DEFAULT)}
+         "smart": copy.deepcopy(SMART_DEFAULT),
+         "torrent": copy.deepcopy(TORRENT_DEFAULT)}
     try:
         with open(CFG, encoding="utf-8") as f:
             j = json.load(f)
@@ -565,8 +568,25 @@ def load_cfg():
                         s["smart"]["ai"][k] = ai[k].strip()
                 if s["smart"]["ai"]["provider"] not in ("anthropic", "openai"):
                     s["smart"]["ai"]["provider"] = "anthropic"
+        tj = j.get("torrent")
+        if isinstance(tj, dict):
+            t = s["torrent"]
+            for k in ("enabled", "seed", "ext_added"):
+                if k in tj:
+                    t[k] = bool(tj[k])
+            for k, lo, hi, cast in (("seed_ratio", 0.1, 100.0, float), ("upload_kbps", 0, 1000000, int),
+                                    ("max_peers", 5, 500, int)):
+                try:
+                    t[k] = max(lo, min(hi, cast(tj[k])))
+                except (KeyError, TypeError, ValueError):
+                    pass
     except Exception:
         pass
+    t = s["torrent"]
+    if not t["ext_added"]:          # uma vez: passa a capturar os arquivos .torrent do navegador
+        if not any(str(x).upper() == "TORRENT" for x in s.get("capture_exts", [])):
+            s.setdefault("capture_exts", []).append("TORRENT")
+        t["ext_added"] = True
     return s
 
 
@@ -2769,6 +2789,831 @@ class MediaDownload(Download):
         self.media["overwrite"] = True   # o yt-dlp não regrava arquivos existentes, a menos que mandem
 
 
+# ====================================================================================
+#  Torrent. O motor é o aria2 (baixado sob demanda, como o yt-dlp); o Raio o controla por RPC local.
+# ====================================================================================
+TORRENT_DIR = os.path.join(APP_DIR, "torrents")      # .torrent guardados (para retomar depois de reiniciar)
+TORRENT_DEFAULT = {"enabled": True, "seed": False, "seed_ratio": 1.0, "upload_kbps": 0, "max_peers": 55,
+                   "ext_added": False}
+ARIA2_KEYS = ["gid", "status", "totalLength", "completedLength", "uploadLength", "downloadSpeed", "uploadSpeed",
+              "connections", "numSeeders", "seeder", "infoHash", "errorCode", "errorMessage", "followedBy",
+              "following", "dir", "files"]
+
+
+class TorrentError(Exception):
+    pass
+
+
+def is_magnet(text):
+    return bool(re.match(r"^magnet:\?", (text or "").strip(), re.I))
+
+
+def is_torrent_name(name):
+    return (name or "").lower().endswith(".torrent")
+
+
+def is_torrent_url(url, name=""):
+    p = urllib.parse.urlparse(url or "")
+    return p.scheme in ("http", "https") and (is_torrent_name(name) or is_torrent_name(urllib.parse.unquote(p.path)))
+
+
+# ---------------------------------------------------------------------------
+#  Leitura de .torrent (bencode) e de links magnet. Só funções puras: nada aqui depende do resto do Raio.
+# ---------------------------------------------------------------------------
+def _bdecode(b, i=0, depth=0):
+    if depth > 40 or i >= len(b):
+        raise TorrentError("arquivo .torrent inválido")
+    c = b[i:i + 1]
+    if c == b"i":
+        j = b.find(b"e", i)
+        raw = b[i + 1:j] if j > 0 else b""
+        if not re.fullmatch(rb"-?\d{1,20}", raw):
+            raise TorrentError("arquivo .torrent inválido (número)")
+        return int(raw), j + 1
+    if c == b"l":
+        i, out = i + 1, []
+        while b[i:i + 1] != b"e":
+            v, i = _bdecode(b, i, depth + 1)
+            out.append(v)
+        return out, i + 1
+    if c == b"d":
+        i, out = i + 1, {}
+        while b[i:i + 1] != b"e":
+            k, i = _bdecode(b, i, depth + 1)
+            if not isinstance(k, bytes):
+                raise TorrentError("arquivo .torrent inválido (chave)")
+            out[k], i = _bdecode(b, i, depth + 1)
+        return out, i + 1
+    if c.isdigit():
+        j = b.find(b":", i)
+        if j < 0 or not re.fullmatch(rb"\d{1,12}", b[i:j]):
+            raise TorrentError("arquivo .torrent inválido (texto)")
+        a = j + 1
+        z = a + int(b[i:j])
+        if z > len(b):
+            raise TorrentError("arquivo .torrent cortado")
+        return b[a:z], z
+    raise TorrentError("arquivo .torrent inválido")
+
+
+def _utext(v):
+    s = v.decode("utf-8", "replace") if isinstance(v, bytes) else str(v)
+    return re.sub(r"[\x00-\x1f]", "", s)
+
+
+def _clean_parts(parts):
+    out = []
+    for p in parts:
+        t = _utext(p).strip()
+        if t and t not in (".", ".."):
+            out.append(re.sub(r"[\\/]", "_", t))
+    return out
+
+
+def parse_torrent(data):
+    """Lê um .torrent. O arquivo vem da internet: qualquer defeito vira TorrentError (nunca outro tipo de erro)."""
+    try:
+        return _parse_torrent(data)
+    except TorrentError:
+        raise
+    except (TypeError, ValueError, AttributeError, KeyError, IndexError, RecursionError, UnicodeError) as ex:
+        raise TorrentError(f"arquivo .torrent inválido ({type(ex).__name__})")
+
+
+def _parse_torrent(data):
+    """Lê um .torrent. Retorna {"name", "hash", "files": [{"path", "length", "pad"}], "total", "multi",
+    "piece_length", "private", "trackers", "comment"}. Levanta TorrentError se não for um .torrent válido."""
+    if len(data) > (16 << 20):            # (em base64 vira < 22 MB: cabe no limite de 32 MB do RPC do aria2)
+        raise TorrentError("arquivo .torrent grande demais")
+    if data[:1] != b"d":
+        raise TorrentError("isto não é um arquivo .torrent")
+    i, top, span = 1, {}, None
+    while data[i:i + 1] != b"e":
+        k, i = _bdecode(data, i, 1)
+        if not isinstance(k, bytes):
+            raise TorrentError("arquivo .torrent inválido")
+        s0 = i
+        top[k], i = _bdecode(data, i, 1)
+        if k == b"info":
+            span = (s0, i)
+    info = top.get(b"info")
+    if not isinstance(info, dict) or not span:
+        raise TorrentError("o .torrent não tem a seção info")
+    h = hashlib.sha1(data[span[0]:span[1]]).hexdigest()
+    name = _utext(info.get(b"name.utf-8") or info.get(b"name") or b"").strip()
+    name = re.sub(r'[\\/:*?"<>|]', "_", name).strip(" .") or h[:12]
+    files, multi = [], False
+    raw = info.get(b"files")
+    if isinstance(raw, list) and raw:
+        multi = True
+        for f in raw:
+            parts = f.get(b"path.utf-8") or f.get(b"path") if isinstance(f, dict) else None
+            ln = f.get(b"length") if isinstance(f, dict) else None
+            comps = _clean_parts(parts) if isinstance(parts, list) else []
+            if not comps or not isinstance(ln, int) or ln < 0:
+                raise TorrentError("o .torrent tem um arquivo inválido na lista")
+            attr = f.get(b"attr", b"")
+            files.append({"path": "/".join(comps), "length": ln, "pad": isinstance(attr, bytes) and b"p" in attr})
+    elif isinstance(info.get(b"length"), int) and info[b"length"] >= 0:
+        files.append({"path": name, "length": info[b"length"], "pad": False})
+    else:
+        raise TorrentError("torrent sem lista de arquivos (torrents v2 puros ainda não são suportados)")
+    trackers = []
+    tiers = top.get(b"announce-list")
+    for t in ([top.get(b"announce")] + [x for tier in (tiers if isinstance(tiers, list) else [])
+                                         if isinstance(tier, list) for x in tier]):
+        t = _utext(t).strip() if isinstance(t, bytes) else ""
+        if t and t not in trackers:
+            trackers.append(t)
+    return {"name": name, "hash": h, "files": files, "multi": multi,
+            "total": sum(f["length"] for f in files if not f["pad"]),
+            "piece_length": info.get(b"piece length") if isinstance(info.get(b"piece length"), int) else 0,
+            "private": bool(info.get(b"private")), "trackers": trackers[:30],
+            "comment": _utext(top.get(b"comment") or b"")[:200]}
+
+
+def parse_magnet(uri):
+    """Lê um link magnet. Retorna {"hash" (40 hex), "name", "trackers", "uri"}."""
+    u = urllib.parse.urlparse((uri or "").strip())
+    if u.scheme.lower() != "magnet":
+        raise TorrentError("isto não é um link magnet")
+    q = urllib.parse.parse_qs(u.query)
+    xt = next((v for v in q.get("xt", []) if v.lower().startswith("urn:btih:")), "")
+    code = xt[9:]
+    if re.fullmatch(r"[0-9a-fA-F]{40}", code):
+        h = code.lower()
+    elif re.fullmatch(r"[A-Za-z2-7]{32}", code):
+        h = base64.b32decode(code.upper()).hex()
+    else:
+        raise TorrentError("o link magnet não tem um hash válido (xt=urn:btih:...)")
+    return {"hash": h, "name": _utext((q.get("dn") or [""])[0]).strip()[:200], "trackers": q.get("tr", [])[:20],
+            "uri": uri.strip()}
+
+
+def magnet_for(info):
+    """Link magnet (com o nome e alguns trackers) para um torrent lido de um arquivo."""
+    m = "magnet:?xt=urn:btih:" + info["hash"] + "&dn=" + urllib.parse.quote(info["name"])
+    for t in info.get("trackers", [])[:3]:
+        m += "&tr=" + urllib.parse.quote(t, safe="")
+    return m
+
+
+def _ranges(idx):
+    """[1, 2, 3, 5] -> "1-3,5" (formato do --select-file do aria2)."""
+    idx, out = sorted(set(idx)), []
+    for n in idx:
+        if out and n == out[-1][1] + 1:
+            out[-1][1] = n
+        else:
+            out.append([n, n])
+    return ",".join(str(a) if a == b else f"{a}-{b}" for a, b in out)
+
+
+# ---- fim das funções puras ----
+
+
+# ---------------------------------------------------------------------------
+#  O processo do aria2
+# ---------------------------------------------------------------------------
+class Aria2Error(Exception):
+    pass
+
+
+def _free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Aria2:
+    """O aria2 rodando em segundo plano, controlado por RPC (127.0.0.1, porta e segredo aleatórios, só deste Raio).
+    Abre quando o primeiro torrent começa e fecha sozinho depois de um tempo sem nenhum torrent ativo; se o Raio
+    fechar, o próprio aria2 também fecha (--stop-with-process)."""
+    IDLE_STOP = 90      # segundos sem nenhum torrent para fechar o aria2
+
+    def __init__(self):
+        self.proc, self.port, self.secret, self.cmd = None, 0, "", []
+        self.lock = threading.RLock()
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))   # nunca passa por proxy
+        self.snapshot, self.snap_time, self.watchers = {}, 0.0, 0
+
+    def running(self):
+        p = self.proc
+        return p is not None and p.poll() is None
+
+    def start(self):
+        with self.lock:
+            if self.running():
+                return
+            exe = find_tool("aria2c")
+            if not exe:
+                raise Aria2Error("no_engine")
+            self.port, self.secret = _free_port(), secrets.token_hex(16)
+            os.makedirs(TORRENT_DIR, exist_ok=True)
+            self.cmd = [exe, "--no-conf=true", "--enable-rpc=true", f"--rpc-listen-port={self.port}",
+                        f"--rpc-secret={self.secret}", "--rpc-listen-all=false", "--rpc-allow-origin-all=false",
+                        f"--stop-with-process={os.getpid()}", "--console-log-level=warn", "--summary-interval=0",
+                        "--show-console-readout=false", "--max-concurrent-downloads=1000",
+                        "--rpc-max-request-size=32M", "--rpc-save-upload-metadata=false", "--enable-dht=true",
+                        "--bt-enable-lpd=true", "--enable-peer-exchange=true", "--auto-save-interval=30",
+                        f"--dht-file-path={os.path.join(TORRENT_DIR, 'dht.dat')}"]
+            try:
+                self.proc = subprocess.Popen(self.cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                             stderr=subprocess.DEVNULL, creationflags=NOWIN)
+            except OSError as ex:
+                self.proc = None
+                raise Aria2Error(f"não consegui abrir o aria2: {ex}")
+            proc, t0 = self.proc, time.time()
+            while True:
+                if proc.poll() is not None:
+                    self.proc = None
+                    raise Aria2Error(f"o aria2 fechou logo ao abrir (código {proc.returncode})")
+                try:
+                    self.call("aria2.getVersion", timeout=1.5)
+                    break
+                except Aria2Error:
+                    if time.time() - t0 > 15:
+                        self.stop()
+                        raise Aria2Error("o aria2 não respondeu a tempo")
+                    time.sleep(0.2)
+            self.snapshot, self.snap_time = {}, 0.0
+            threading.Thread(target=self._poll_loop, args=(proc,), daemon=True).start()
+            log(f"aria2 iniciado (porta {self.port})")
+
+    def _rpc(self, method, params, timeout=10):
+        body = json.dumps({"jsonrpc": "2.0", "id": "raio", "method": method, "params": params}).encode()
+        r = urllib.request.Request(f"http://127.0.0.1:{self.port}/jsonrpc", data=body,
+                                   headers={"Content-Type": "application/json"})
+        try:
+            with self.opener.open(r, timeout=timeout) as resp:
+                j = json.loads(resp.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as ex:         # o aria2 responde erros de RPC com HTTP 400 e corpo JSON
+            try:
+                j = json.loads(ex.read().decode("utf-8", "replace"))
+            except Exception:
+                raise Aria2Error(f"o aria2 respondeu HTTP {ex.code}")
+        except Exception as ex:
+            raise Aria2Error(f"sem resposta do aria2: {type(ex).__name__}")
+        if isinstance(j, dict) and j.get("error"):
+            e = j["error"]
+            raise Aria2Error(str(e.get("message") if isinstance(e, dict) else e))
+        return j.get("result") if isinstance(j, dict) else None
+
+    def call(self, method, *params, timeout=10):
+        return self._rpc(method, ["token:" + self.secret] + list(params), timeout)
+
+    def multicall(self, calls, timeout=10):
+        """Várias chamadas num só pedido (o aria2 recomenda: cada validação do segredo é propositalmente lenta)."""
+        res = self._rpc("system.multicall", [[{"methodName": m, "params": ["token:" + self.secret] + list(p)}
+                                              for m, p in calls]], timeout)
+        out = []
+        for part in res or []:
+            if isinstance(part, dict):
+                raise Aria2Error(str(part.get("message") or part))
+            out.append(part[0])
+        return out
+
+    def _poll_loop(self, proc):
+        idle_since = time.time()
+        while self.proc is proc and proc.poll() is None:
+            time.sleep(1.0)
+            try:
+                a, w, s = self.multicall([("aria2.tellActive", [ARIA2_KEYS]), ("aria2.tellWaiting", [0, 500, ARIA2_KEYS]),
+                                          ("aria2.tellStopped", [0, 500, ARIA2_KEYS])], timeout=5)
+                self.snapshot = {st["gid"]: st for lst in (s, w, a) for st in lst}     # o mais recente por último
+                self.snap_time = time.time()
+            except Exception:
+                continue
+            if self.watchers > 0 or any(st.get("status") in ("active", "waiting", "paused")
+                                        for st in self.snapshot.values()):
+                idle_since = time.time()
+            elif time.time() - idle_since > self.IDLE_STOP:
+                log("aria2 fechado (sem torrents ativos)")
+                self.stop()
+                return
+
+    def get_status(self, gid, direct=False):
+        """Estado do download `gid` (da última leitura, ou direto do aria2). None se o aria2 não o conhece."""
+        st = self.snapshot.get(gid)
+        if st is not None and not direct and time.time() - self.snap_time < 4:
+            return st
+        try:
+            return self.call("aria2.tellStatus", gid, ARIA2_KEYS)
+        except Aria2Error:
+            return None
+
+    def find_hash(self, h):
+        for st in list(self.snapshot.values()):
+            if st.get("infoHash") == h and st.get("status") in ("active", "waiting", "paused"):
+                return st
+        return None
+
+    def add_watch(self):
+        with self.lock:
+            self.watchers += 1
+
+    def remove_watch(self):
+        with self.lock:
+            self.watchers = max(0, self.watchers - 1)
+
+    def stop(self):
+        with self.lock:
+            proc, self.proc = self.proc, None
+        if not proc:
+            return
+        try:
+            if proc.poll() is None:
+                try:
+                    self._rpc("aria2.forceShutdown", ["token:" + self.secret], timeout=2)
+                except Aria2Error:
+                    pass
+                try:
+                    proc.wait(3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        except OSError:
+            pass
+
+
+ARIA2 = Aria2()
+
+
+# ---------------------------------------------------------------------------
+#  Metadados de um link magnet (os arquivos que o torrent tem), antes de decidir o que baixar
+# ---------------------------------------------------------------------------
+def save_torrent_file(data, h):
+    os.makedirs(TORRENT_DIR, exist_ok=True)
+    p = os.path.join(TORRENT_DIR, h + ".torrent")
+    with open(p + ".tmp", "wb") as f:
+        f.write(data)
+    os.replace(p + ".tmp", p)
+    return p
+
+
+def fetch_magnet_metadata(magnet, cancel, tick=None, timeout=150):
+    """Pede ao aria2 só os metadados do magnet (a lista de arquivos). Retorna (bytes_do_.torrent, info).
+    `cancel` é um threading.Event; `tick(segundos, conexões)` é chamado a cada meio segundo."""
+    m = parse_magnet(magnet)
+    meta_dir = os.path.join(TORRENT_DIR, "meta")
+    os.makedirs(meta_dir, exist_ok=True)
+    path = os.path.join(meta_dir, m["hash"] + ".torrent")
+    mgr = ARIA2
+    mgr.start()
+    mgr.add_watch()
+    gid, t0 = None, time.time()
+    try:
+        gid = mgr.call("aria2.addUri", [magnet.strip()],
+                       {"dir": meta_dir, "bt-metadata-only": "true", "bt-save-metadata": "true",
+                        "bt-load-saved-metadata": "true", "seed-time": "0"})
+        while True:
+            if cancel.is_set():
+                raise InterruptedError
+            if os.path.isfile(path):
+                try:
+                    data = open(path, "rb").read()
+                    info = parse_torrent(data)
+                    if info["hash"] == m["hash"]:
+                        return data, info
+                except (TorrentError, OSError):
+                    pass            # arquivo ainda sendo gravado: tenta no próximo ciclo
+            if time.time() - t0 > timeout:
+                raise TorrentError("Não consegui obter as informações do torrent. Talvez não haja ninguém "
+                                   "compartilhando agora (ou o link está incompleto).")
+            st = {}
+            try:
+                st = mgr.call("aria2.tellStatus", gid, ["status", "errorMessage", "connections"])
+            except Aria2Error:
+                pass
+            if st.get("status") == "error":
+                raise TorrentError(st.get("errorMessage") or "erro ao buscar o torrent")
+            if tick:
+                tick(time.time() - t0, int(st.get("connections") or 0))
+            cancel.wait(0.5)
+    finally:
+        mgr.remove_watch()
+        if gid:
+            for meth in ("aria2.forceRemove", "aria2.removeDownloadResult"):
+                try:
+                    mgr.call(meth, gid)
+                except Aria2Error:
+                    pass
+
+
+# ---------------------------------------------------------------------------
+#  O download
+# ---------------------------------------------------------------------------
+class TorrentDownload(Download):
+    """Torrent baixado pelo aria2. Aparece na lista como qualquer download (pausar, retomar, fila, limite de
+    velocidade, categorias...). O .torrent fica guardado em TORRENT_DIR: é ele que permite retomar depois."""
+
+    _aria_speed = 0.0
+
+    def __init__(self, url, folder, conns=8, headers=None, torrent=None):
+        super().__init__(url, folder, conns, headers)
+        self.torrent = dict(torrent or {})
+        self.resumable, self.probed = True, True
+        self.gid, self._done, self.peers, self.seeds = "", 0, 0, 0
+        self.up_speed, self.seeding, self.fstate = 0.0, False, {}
+        self._last_lim = None
+        if self.torrent.get("name") and not self.name:
+            self.name = self.torrent["name"]
+        self._refresh_size()
+
+    # a velocidade vem do aria2 (o tick do Raio a estimaria pelos bytes lidos a cada 1 s e ficaria oscilando)
+    @property
+    def speed(self):
+        return self._aria_speed if self.status == "Baixando" else 0.0
+
+    @speed.setter
+    def speed(self, v):
+        pass
+
+    @property
+    def downloaded(self):
+        if self.status == "Concluído":
+            return self.size or 0
+        return min(self._done, self.size) if self.size else self._done
+
+    # ---------- arquivos ----------
+    def selected_indexes(self):
+        """Índices (a partir de 1, como no aria2) dos arquivos escolhidos; todos os reais se nada foi escolhido."""
+        sel = self.torrent.get("selected")
+        real = [i for i, f in enumerate(self.torrent.get("files", []), 1) if not f.get("pad")]
+        return real if sel is None else [i for i in sel if i in real]
+
+    def _refresh_size(self):
+        files = self.torrent.get("files")
+        if files:
+            self.size = sum(files[i - 1]["length"] for i in self.selected_indexes())
+
+    def content_paths(self):
+        """Caminhos (dentro da pasta de destino) dos arquivos deste torrent, para apagar com segurança."""
+        t, base = self.torrent, os.path.abspath(self.folder)
+        out = []
+        for f in t.get("files", []):
+            rel = f["path"] if t.get("multi") is False else t.get("name", "") + "/" + f["path"]
+            p = os.path.abspath(os.path.join(base, *rel.split("/")))
+            if os.path.commonpath([p, base]) == base and p != base:
+                out.append(p)
+        return out
+
+    def delete_content(self):
+        """Apaga o que foi baixado deste torrent (só os arquivos dele) e o arquivo de controle do aria2."""
+        t, base = self.torrent, os.path.abspath(self.folder)
+        paths = self.content_paths()
+        top = os.path.abspath(os.path.join(base, t.get("name", ""))) if t.get("name") else ""
+        for p in paths + ([top + ".aria2"] if top else []):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+        for p in sorted({os.path.dirname(x) for x in paths}, key=len, reverse=True):     # pastas que ficaram vazias
+            while len(p) > len(base) and os.path.commonpath([p, base]) == base:
+                try:
+                    os.rmdir(p)
+                except OSError:
+                    break
+                p = os.path.dirname(p)
+
+    # ---------- persistência ----------
+    def to_dict(self):
+        j = super().to_dict()
+        j["torrent"] = self.torrent
+        return j
+
+    @classmethod
+    def from_dict(cls, d):
+        o = super().from_dict(d)
+        o.torrent = dict(d.get("torrent") or {})
+        o.name = o.name or o.torrent.get("name")
+        o._refresh_size()
+        return o
+
+    def seg_rows(self):
+        """Linhas da tabela de baixo do progresso: um arquivo por linha."""
+        rows = []
+        for i in self.selected_indexes():
+            f = self.torrent["files"][i - 1]
+            got = f["length"] if self.status == "Concluído" else min(self.fstate.get(i, 0), f["length"])
+            pct = 100 if self.status == "Concluído" or got >= f["length"] else (got * 100 // f["length"] if f["length"] else 0)
+            rows.append((len(rows) + 1, got, f"{f['path']} ({pct}%)"))
+        return rows
+
+    # ---------- controle ----------
+    def _limit_kbps(self):
+        lims = [k for k in (self.limit_kbps, GLOBAL["kbps"]) if k > 0]
+        return min(lims) if lims else 0
+
+    def _check_space(self):
+        """Confere o espaço livre antes de começar (menos o que já foi baixado)."""
+        need = max(0, (self.size or 0) - self._done) + 64 * 1024 * 1024
+        try:
+            livre = shutil.disk_usage(os.path.abspath(self.folder)).free
+        except OSError:
+            return
+        if livre < need:
+            raise OSError(f"Espaço livre insuficiente em {self.folder}: precisa de {pt(fmt_size(need, 2))} "
+                          f"e há {pt(fmt_size(livre, 2))}.")
+
+    def _options(self, s):
+        t, tcfg = self.torrent, s["torrent"]
+        fs = (volume_fs(self.folder) or "").lower()
+        have_data = any(os.path.exists(p) for p in self.content_paths())
+        no_control = not os.path.exists(os.path.join(self.folder, t.get("name", "") + ".aria2"))
+        # "check-integrity" recalcula o hash de tudo que já está no disco: só vale a pena quando há arquivos mas o
+        # arquivo de controle do aria2 se perdeu (senão toda retomada de um torrent grande levaria minutos)
+        o = {"dir": self.folder, "check-integrity": "true" if (have_data and no_control) else "false", "pause": "false",
+             "file-allocation": "none" if fs in ("exfat", "fat32", "fat") else "falloc",
+             "bt-max-peers": str(tcfg["max_peers"]), "max-download-limit": f"{self._limit_kbps()}K"}
+        if tcfg["seed"]:
+            o["seed-ratio"] = str(tcfg["seed_ratio"])
+        else:
+            o["seed-time"] = "0"
+        if tcfg["upload_kbps"] > 0:
+            o["max-upload-limit"] = f"{tcfg['upload_kbps']}K"
+        sel = self.selected_indexes()
+        if len(sel) < sum(1 for f in t["files"] if not f.get("pad")):
+            o["select-file"] = _ranges(sel)
+        return o
+
+    def _add(self, mgr, s):
+        path = self.torrent.get("file", "")
+        if not path or not os.path.isfile(path):
+            raise TorrentError("O arquivo .torrent guardado pelo Raio sumiu. Adicione o torrent de novo.")
+        with open(path, "rb") as f:
+            b64 = base64.b64encode(f.read()).decode()
+        self._last_lim = self._limit_kbps()
+        return mgr.call("aria2.addTorrent", b64, [], self._options(s))
+
+    def _ensure(self, mgr, s):
+        """Garante que o aria2 está rodando e conhece este torrent (retoma se já conhece)."""
+        mgr.start()
+        st = mgr.get_status(self.gid, direct=True) if self.gid else None
+        if st is None:
+            st = mgr.find_hash(self.torrent.get("hash"))
+        if st is None:
+            self.gid = self._add(mgr, s)
+        else:
+            self.gid = st["gid"]
+            if st.get("status") == "paused":
+                mgr.call("aria2.unpause", self.gid)
+
+    def _apply(self, st):
+        """Copia o estado do aria2 para este download."""
+        self._done = int(st.get("completedLength") or 0)
+        self._aria_speed = float(st.get("downloadSpeed") or 0)
+        self.up_speed = float(st.get("uploadSpeed") or 0)
+        self.peers, self.seeds = int(st.get("connections") or 0), int(st.get("numSeeders") or 0)
+        for f in st.get("files") or []:
+            try:
+                self.fstate[int(f["index"])] = int(f.get("completedLength") or 0)
+            except (KeyError, ValueError):
+                pass
+        if self.seeding:
+            up = int(st.get("uploadLength") or 0)
+            self.note = f"Semeando: {pt(fmt_size(up))} enviados (razão {up / max(self.size or 1, 1):.2f})"
+        elif self.peers == 0 and not self._aria_speed:
+            self.note = "Procurando fontes..." if not self._done else "Sem conexões..."
+        else:
+            self.note = f"{self.peers} conexões, {self.seeds} fontes completas" + (
+                f", enviando {pt(fmt_size(self.up_speed))}/s" if self.up_speed > 1 else "")
+        self.segs = [[0, max((self.size or 1) - 1, 0), min(self._done, self.size or self._done)]]
+
+    @staticmethod
+    def _err_text(st):
+        code, msg = str(st.get("errorCode") or ""), st.get("errorMessage") or "erro no aria2"
+        return {"9": "Espaço livre insuficiente no disco.", "13": "O arquivo já existe e não pôde ser retomado.",
+                "17": "Erro ao gravar no disco.", "16": "Não consegui criar o arquivo (pasta sem permissão?).",
+                "18": "Não consegui criar a pasta de destino."}.get(code, msg)
+
+    def _final_path(self, st):
+        base = st.get("dir") or self.folder
+        files = st.get("files") or []
+        if files:
+            p = files[0].get("path") or ""
+            if p:
+                top = os.path.relpath(p, base).split(os.sep)[0]
+                if top and not top.startswith(".."):
+                    return os.path.join(base, top)
+        return os.path.join(self.folder, self.torrent.get("name", ""))
+
+    def _finish(self, st):
+        self._apply(st)
+        self._done = self.size or self._done
+        self.path = self._final_path(st)
+        self.name = os.path.basename(self.path) or self.torrent.get("name")
+        self.last_try = time.time()
+        self.status = "Concluído"
+
+    def _run(self):
+        s, mgr = SETTINGS_REF["s"], ARIA2
+        watching = False
+        try:
+            self.stop.clear()
+            self.failed, self.error, self.status, self.note = False, "", "Baixando", "Iniciando o torrent..."
+            self.last_try, self.seeding = time.time(), False
+            os.makedirs(self.folder, exist_ok=True)
+            self._check_space()
+            mgr.add_watch()
+            watching = True
+            self._ensure(mgr, s)
+            self._watch(mgr, s)
+        except Aria2Error as ex:
+            if str(ex) == "no_engine":
+                self.error = "Falta o aria2 (motor de torrent). Veja Opções > Torrent."
+                TRAY_EVENTS.put(("torrent_setup",))
+            else:
+                self.error = str(ex)
+            self.failed, self.status = True, "Erro"
+        except TorrentError as ex:
+            self.error, self.failed, self.status = str(ex), True, "Erro"
+        except Exception as ex:
+            self.error, self.failed, self.status = f"{type(ex).__name__}: {ex}", True, "Erro"
+        finally:
+            if watching:
+                mgr.remove_watch()
+            if self.status != "Concluído":
+                self._aria_speed = 0.0
+            self.note = "" if not self.seeding else self.note
+
+    def _watch(self, mgr, s):
+        missing, readded = 0, False
+        while True:
+            if self.stop.wait(1.0):
+                try:
+                    mgr.call("aria2.forcePause", self.gid)
+                except Aria2Error:
+                    pass
+                self.status, self.note = "Pausado", ""
+                return
+            lim = self._limit_kbps()
+            if lim != self._last_lim:                       # o limite de velocidade pode mudar durante o download
+                try:
+                    mgr.call("aria2.changeOption", self.gid, {"max-download-limit": f"{lim}K"})
+                    self._last_lim = lim
+                except Aria2Error:
+                    pass
+            st = mgr.get_status(self.gid)
+            if st is None:
+                missing += 1
+                if missing >= 6:                            # o aria2 reiniciou e perdeu o download: adiciona de novo
+                    if readded:
+                        raise Aria2Error("O aria2 perdeu este download.")
+                    mgr.start()
+                    self.gid, readded, missing = self._add(mgr, s), True, 0
+                continue
+            missing = 0
+            status = st.get("status")
+            if status == "error":
+                raise TorrentError(self._err_text(st))
+            if status == "removed":
+                self.status = "Pausado"
+                return
+            self._apply(st)
+            if status == "complete" or st.get("seeder") == "true":
+                self._finish(st)
+                if status != "complete":
+                    self._seed(mgr, st)
+                return
+
+    def _seed(self, mgr, st):
+        """Depois de concluir, continua semeando (se o usuário quiser) sem ocupar uma vaga da fila."""
+        self.seeding = True
+        self._apply(st)
+        while not self.stop.wait(2.0):
+            st = mgr.get_status(self.gid)
+            if st is None or st.get("status") in ("complete", "removed", "error"):
+                break
+            self._apply(st)
+        self.seeding, self.note = False, ""
+
+    def _remove_from_aria2(self):
+        gid, self.gid = self.gid, ""
+        if gid and ARIA2.running():
+            for meth in ("aria2.forceRemove", "aria2.removeDownloadResult"):
+                try:
+                    ARIA2.call(meth, gid)
+                except Aria2Error:
+                    pass
+
+    def cancel(self, delete_file=True):
+        self.stop.set()
+        if self.thread:
+            self.thread.join(timeout=6)
+        self._remove_from_aria2()
+        if delete_file and self.status != "Concluído":
+            self.delete_content()
+
+    def reset(self):
+        self.stop.set()
+        if self.thread:
+            self.thread.join(timeout=6)
+        self._remove_from_aria2()
+        self.delete_content()
+        self._done, self.fstate, self.segs = 0, {}, []
+        self.error, self.failed, self._aria_speed = "", False, 0.0
+        self.path, self.status, self.seeding = None, "Na fila", False
+
+
+# ---------------------------------------------------------------------------
+#  Associar links magnet e arquivos .torrent ao Raio (só Windows; registro do usuário, sem administrador)
+# ---------------------------------------------------------------------------
+ASSOC_KEYS = (r"Software\Classes\Raio.Magnet", r"Software\Classes\Raio.Torrent", r"Software\Raio\Capabilities")
+
+
+def _assoc_cmd():
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}" "%1"'
+    exe = sys.executable
+    pw = os.path.join(os.path.dirname(exe), "pythonw.exe")
+    return f'"{pw if os.path.exists(pw) else exe}" "{os.path.abspath(__file__)}" "%1"'
+
+
+def torrent_assoc_set(on):
+    """Registra (ou remove) o Raio como programa para links magnet e arquivos .torrent. Retorna uma mensagem de
+    erro, ou "" se deu certo. O Windows ainda exige que o usuário escolha o Raio em Aplicativos padrão se outro
+    programa já for o padrão: o registro só faz o Raio aparecer na lista."""
+    if not sys.platform.startswith("win"):
+        return "Só funciona no Windows."
+    try:
+        import winreg
+        root = winreg.HKEY_CURRENT_USER
+
+        def put(path, name, value):
+            with winreg.CreateKeyEx(root, path, 0, winreg.KEY_WRITE) as k:
+                winreg.SetValueEx(k, name, 0, winreg.REG_SZ, value)
+
+        if on:
+            cmd, icon = _assoc_cmd(), (sys.executable if getattr(sys, "frozen", False) else "")
+            put(r"Software\Classes\Raio.Magnet", "", "Link magnet (Raio)")
+            put(r"Software\Classes\Raio.Magnet", "URL Protocol", "")
+            put(r"Software\Classes\Raio.Magnet\shell\open\command", "", cmd)
+            put(r"Software\Classes\Raio.Torrent", "", "Arquivo torrent (Raio)")
+            put(r"Software\Classes\Raio.Torrent\shell\open\command", "", cmd)
+            if icon:
+                put(r"Software\Classes\Raio.Magnet\DefaultIcon", "", icon + ",0")
+                put(r"Software\Classes\Raio.Torrent\DefaultIcon", "", icon + ",0")
+            put(r"Software\Raio\Capabilities", "ApplicationName", "Raio Gerenciador de Downloads")
+            put(r"Software\Raio\Capabilities", "ApplicationDescription", "Gerenciador de downloads")
+            put(r"Software\Raio\Capabilities\URLAssociations", "magnet", "Raio.Magnet")
+            put(r"Software\Raio\Capabilities\FileAssociations", ".torrent", "Raio.Torrent")
+            put(r"Software\RegisteredApplications", "Raio", r"Software\Raio\Capabilities")
+            put(r"Software\Classes\.torrent\OpenWithProgids", "Raio.Torrent", "")
+        else:
+            def kill(path):
+                try:
+                    with winreg.OpenKey(root, path, 0, winreg.KEY_READ) as k:
+                        subs = []
+                        try:
+                            while True:
+                                subs.append(winreg.EnumKey(k, len(subs)))
+                        except OSError:
+                            pass
+                    for sub in subs:
+                        kill(path + "\\" + sub)
+                    winreg.DeleteKey(root, path)
+                except OSError:
+                    pass
+            for p in ASSOC_KEYS:
+                kill(p)
+            try:                                  # a chave-mãe só some se ficou vazia (nunca apaga o que não é nosso)
+                with winreg.OpenKey(root, r"Software\Raio", 0, winreg.KEY_READ) as k:
+                    nsub, nval, _t = winreg.QueryInfoKey(k)
+                if not nsub and not nval:
+                    winreg.DeleteKey(root, r"Software\Raio")
+            except OSError:
+                pass
+            for path, name in ((r"Software\RegisteredApplications", "Raio"),
+                               (r"Software\Classes\.torrent\OpenWithProgids", "Raio.Torrent")):
+                try:
+                    with winreg.OpenKey(root, path, 0, winreg.KEY_WRITE) as k:
+                        winreg.DeleteValue(k, name)
+                except OSError:
+                    pass
+        return ""
+    except Exception as ex:
+        return f"{type(ex).__name__}: {ex}"
+
+
+def torrent_assoc_get():
+    """True se o Raio está registrado para links magnet e arquivos .torrent."""
+    if not sys.platform.startswith("win"):
+        return False
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\Raio.Magnet\shell\open\command") as k:
+            return bool(winreg.QueryValueEx(k, "")[0])
+    except Exception:
+        return False
+
+
+def open_default_apps_settings():
+    try:
+        os.startfile("ms-settings:defaultapps")
+    except Exception as ex:
+        log(f"Configurações de aplicativos padrão: {ex!r}")
+
+
 def detect_browser(ua, browsers):
     """Identifica o navegador pelo User-Agent (primeiro que combinar, na ordem da lista)."""
     ua = (ua or "").lower()
@@ -2814,6 +3659,8 @@ def capture_decision(s, url, filename="", ua="", mods="", manual=False):
     # extensão. Se veio do endereço (sem nome real do navegador) e não parece extensão, trata como sem extensão.
     if not filename and not re.fullmatch(r"[A-Z0-9]{1,6}", ext):
         ext = ""
+    if ext == "TORRENT" and not s.get("torrent", {}).get("enabled", True):
+        return False, "torrent desligado"
     # sem extensão, ou página dinâmica (download.php, get.aspx...): o nome real vem do servidor, então captura
     if ext and ext not in DYNAMIC_EXTS and not any(fnmatch.fnmatchcase(ext, pat.upper()) for pat in s["capture_exts"]):
         return False, "tipo de arquivo"
@@ -2826,6 +3673,8 @@ WEB_EXTS = {"HTML", "HTM", "XHTML", "SHTML", "PHP", "ASP", "ASPX", "JSP", "CGI"}
 def looks_like_download(text, s):
     """True se o texto copiado parece um link de arquivo: URL http(s) única cuja extensão está na lista
     de tipos de arquivos das Opções (ou é uma extensão que não seja de página web)."""
+    if is_magnet(text) and not re.search(r"\s", text.strip()):          # link magnet copiado
+        return bool(s.get("torrent", {}).get("enabled", True))
     if not text or re.search(r"\s", text) or not re.match(r"^https?://\S+$", text):
         return False
     if playlist_kind(text) == "playlist":
@@ -2963,7 +3812,14 @@ class Bridge(BaseHTTPRequestHandler):
         if not self._allowed():
             return self._send(403)
         if self.path == "/show":   # outra instância do Raio pedindo para trazer esta janela de volta
-            INBOX.put({"show": True})
+            items = []
+            try:     # e, se ela foi aberta com um link magnet ou um arquivo .torrent, passa isso adiante
+                n = int(self.headers.get("Content-Length", 0))
+                items = [x for x in (json.loads(self.rfile.read(min(n, 65536)) or b"{}").get("open") or [])
+                         if isinstance(x, str)][:20]
+            except Exception:
+                pass
+            INBOX.put({"show": True, "open": items})
             return self._send(200, {"ok": True, "app": "Raio"})
         if self.path in ("/media/formats", "/media/download"):
             return self._media()
@@ -3007,10 +3863,12 @@ def start_bridge():
     return srv
 
 
-def already_running():
-    """True se já existe um Raio rodando (e, nesse caso, pede para ele mostrar a janela)."""
+def already_running(args=None):
+    """True se já existe um Raio rodando (e, nesse caso, pede para ele mostrar a janela e abrir `args`:
+    links magnet / arquivos .torrent recebidos na linha de comando)."""
     try:
-        r = urllib.request.Request(f"http://127.0.0.1:{PORT}/show", data=b"{}", method="POST",
+        r = urllib.request.Request(f"http://127.0.0.1:{PORT}/show", data=json.dumps({"open": list(args or [])}).encode(),
+                                   method="POST",
                                    headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(r, timeout=1.5) as resp:
             return json.loads(resp.read()).get("app") == "Raio"
@@ -3920,7 +4778,7 @@ class CompleteDialog:
         win.protocol("WM_DELETE_WINDOW", self.close)
         win.bind("<Escape>", lambda e: self.close())
         try:
-            size = os.path.getsize(d.path)
+            size = d.size if isinstance(d, TorrentDownload) else os.path.getsize(d.path)
         except OSError:
             size = d.size or 0
         self.url_var = tk.StringVar(value=d.url)    # precisam ficar em self, senão o Tk apaga o texto
@@ -4231,6 +5089,312 @@ def ask_delete(app, msg, title="Excluir"):
     return res["ok"], var.get()
 
 
+class TorrentDialog:
+    """Janela "Adicionar torrent": mostra os arquivos (marque os que quer), a categoria e a pasta de destino.
+    Para um link magnet, primeiro busca a lista de arquivos nos outros computadores (pode levar um pouco)."""
+
+    def __init__(self, app, magnet="", data=None, name=""):
+        self.app, self.cats = app, app.settings["categories"]
+        self.magnet, self.data, self.hint = (magnet or "").strip(), data, name
+        self.info, self.checked, self.new_cats = None, [], set()
+        self.cancel_evt, self.result, self.progress = threading.Event(), {}, (0.0, 0)
+        self.cat_touched, self.closed = False, False
+        if self.magnet:
+            try:
+                parse_magnet(self.magnet)
+            except TorrentError as ex:
+                self.closed = True
+                messagebox.showerror("Torrent", str(ex), parent=app.root)
+                return
+        win = self.win = tk.Toplevel(app.root)
+        win.title("Adicionar torrent")
+        win.transient(app.root)
+        win.minsize(560, 430)
+        win.geometry("680x540")
+        win.protocol("WM_DELETE_WINDOW", self.cancel)
+        f = ttk.Frame(win, padding=12)
+        f.pack(fill="both", expand=True)
+        self.title_var = tk.StringVar(value=name or "Obtendo as informações do torrent...")
+        self.sub_var, self.status_var, self.sel_var = tk.StringVar(), tk.StringVar(), tk.StringVar()
+        ttk.Label(f, textvariable=self.title_var, font=("Segoe UI", 10, "bold"), wraplength=640).pack(anchor="w")
+        ttk.Label(f, textvariable=self.sub_var, foreground="#555555").pack(anchor="w", pady=(2, 6))
+
+        tf = ttk.Frame(f)
+        tf.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(tf, columns=("size",), height=10, selectmode="browse")
+        self.tree.heading("#0", text="Arquivo (clique para marcar ou desmarcar)")
+        self.tree.heading("size", text="Tamanho")
+        self.tree.column("#0", width=480, stretch=True)
+        self.tree.column("size", width=100, anchor="e", stretch=False)
+        sb = ttk.Scrollbar(tf, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="left", fill="y")
+        self.tree.bind("<Button-1>", self.on_click)
+        self.tree.bind("<space>", self.on_space)
+
+        bar = ttk.Frame(f)
+        bar.pack(fill="x", pady=(6, 8))
+        self.btn_all = ttk.Button(bar, text="Marcar todos", command=lambda: self.set_all(True), state="disabled")
+        self.btn_none = ttk.Button(bar, text="Desmarcar todos", command=lambda: self.set_all(False), state="disabled")
+        self.btn_all.pack(side="left")
+        self.btn_none.pack(side="left", padx=6)
+        ttk.Label(bar, textvariable=self.sel_var).pack(side="right")
+
+        g = ttk.Frame(f)
+        g.pack(fill="x")
+        g.columnconfigure(1, weight=1)
+        first = "Geral" if "Geral" in self.cats else next(iter(self.cats))
+        self.cat_var = tk.StringVar(value=first)
+        self.folder_var = tk.StringVar(value=self.cats[first]["folder"])
+        ttk.Label(g, text="Categoria:", width=12).grid(row=0, column=0, sticky="w", pady=2)
+        self.cat_box = ttk.Combobox(g, textvariable=self.cat_var, values=list(self.cats), state="readonly", width=26)
+        self.cat_box.grid(row=0, column=1, sticky="w", pady=2)
+        self.cat_box.bind("<<ComboboxSelected>>", self.on_cat)
+        ttk.Label(g, text="Salvar em:", width=12).grid(row=1, column=0, sticky="w", pady=2)
+        ttk.Entry(g, textvariable=self.folder_var).grid(row=1, column=1, sticky="we", pady=2)
+        ttk.Button(g, text="...", width=3, command=self.browse).grid(row=1, column=2, padx=(4, 0))
+        self.folder_var.trace_add("write", lambda *_: self.update_summary())
+
+        ttk.Label(f, textvariable=self.status_var, wraplength=640, justify="left").pack(anchor="w", pady=(8, 0))
+        btns = ttk.Frame(f)
+        btns.pack(pady=(10, 0))
+        self.btn_later = ttk.Button(btns, text="Baixar mais tarde", command=lambda: self.commit(False), state="disabled")
+        self.btn_go = ttk.Button(btns, text="Iniciar download", command=lambda: self.commit(True), state="disabled")
+        self.btn_later.pack(side="left", padx=4)
+        self.btn_go.pack(side="left", padx=4)
+        ttk.Button(btns, text="Cancelar", command=self.cancel).pack(side="left", padx=4)
+        win.bind("<Escape>", lambda _e: self.cancel())
+        center_front(win)
+
+        if self.magnet and not os.path.exists(os.path.join(TORRENT_DIR, "dht.dat")):
+            self.status_var.set("Na primeira vez o Windows pode perguntar se o Raio pode usar a rede: permita, "
+                                "senão o torrent não encontra ninguém.")
+        threading.Thread(target=self._loader, daemon=True).start()
+        self.poll()
+
+    # ---------- carregar a lista de arquivos ----------
+    def _tick(self, secs, conns):
+        self.progress = (secs, conns)
+
+    def _loader(self):
+        """Em segundo plano: lê o .torrent (ou busca os metadados do magnet) e pede a sugestão de categoria."""
+        r = self.result
+        try:
+            if self.data is None:
+                self.data, _info = fetch_magnet_metadata(self.magnet, self.cancel_evt, self._tick)
+            info = parse_torrent(self.data)
+            r["info"] = info
+            sm = self.app.settings["smart"]
+            if sm["enabled"]:
+                entries = [f["path"] for f in info["files"] if not f["pad"]]
+                res, err, _fatal = smart_decide(sm, info["name"], "", entries, info["total"], list(self.cats))
+                if err:
+                    log(f"Classificação (torrent): {err}")
+                if res["label"]:
+                    r["smart"] = res
+        except InterruptedError:
+            r["cancelled"] = True
+        except TorrentError as ex:
+            r["err"] = str(ex)
+        except Aria2Error as ex:
+            r["err"] = ("Falta o aria2 (motor de torrent). Veja Opções > Torrent." if str(ex) == "no_engine"
+                        else f"Problema com o aria2: {ex}")
+        except Exception as ex:
+            r["err"] = f"{type(ex).__name__}: {ex}"
+        r["done"] = True
+
+    def poll(self):
+        try:
+            if self.closed or not self.win.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        if not self.result.get("done"):
+            secs, conns = self.progress
+            if self.magnet and secs:
+                self.status_var.set(f"Procurando o torrent na rede... {secs:.0f} s ({conns} conexões)" +
+                                    ("\nPode demorar quando poucos computadores compartilham este arquivo." if secs > 25 else ""))
+            self.win.after(250, self.poll)
+            return
+        self._loaded()
+
+    def _loaded(self):
+        r = self.result
+        if r.get("cancelled") or self.closed or getattr(self, "_shown", False):
+            return
+        self._shown = True
+        if r.get("err"):
+            messagebox.showerror("Torrent", r["err"], parent=self.win)
+            self.cancel()
+            return
+        self.info = info = r["info"]
+        dup = self.app.torrent_dup(info["hash"])
+        if dup:
+            messagebox.showinfo("Torrent", f"Este torrent já está na lista:\n\n{dup.name}", parent=self.win)
+            self.cancel()
+            return
+        n_real = sum(1 for f in info["files"] if not f["pad"])
+        self.title_var.set(info["name"])
+        self.sub_var.set(f"{n_real} arquivo(s), {pt(fmt_size(info['total'], 2))}" +
+                         ("  \u2014  torrent privado" if info["private"] else ""))
+        self.status_var.set("")
+        self.fill()
+        big = max((f for f in info["files"] if not f["pad"]), key=lambda f: f["length"], default=None)
+        cat = self.pick(os.path.basename(big["path"]) if big else info["name"], r.get("smart"))
+        if cat in self.cats:
+            self.cat_var.set(cat)
+            self.folder_var.set(self.cats[cat]["folder"])
+        for b in (self.btn_all, self.btn_none, self.btn_later, self.btn_go):
+            b.configure(state="normal")
+        self.update_summary()
+
+    # ---------- categoria (sugerida; categoria nova só vale se o usuário concluir) ----------
+    def pick(self, name, res=None):
+        before = set(self.cats)
+        cat = self.app.pick_category(name, "", res, create=True)
+        for c in (set(self.cats) - before) | ({cat} & set(self.app.tentative) - self.new_cats):
+            self.new_cats.add(c)
+            self.app.tentative_use(c)
+        self.cat_box.configure(values=list(self.cats))
+        return cat
+
+    def release_new_cats(self, keep=""):
+        for c in list(self.new_cats):
+            self.app.tentative_release(c, keep=(c == keep))
+        self.new_cats.clear()
+
+    def on_cat(self, _e=None):
+        self.cat_touched = True
+        c = self.cat_var.get()
+        if c in self.cats:
+            self.folder_var.set(self.cats[c]["folder"])
+
+    def browse(self):
+        d = filedialog.askdirectory(initialdir=self.folder_var.get() or DEFAULT_FOLDER, parent=self.win)
+        if d:
+            self.folder_var.set(os.path.normpath(d))
+
+    # ---------- seleção de arquivos ----------
+    def fill(self):
+        files = self.info["files"]
+        self.checked = [True] * len(files)
+        for i, f in enumerate(files):
+            if not f["pad"]:
+                self.tree.insert("", "end", iid=str(i), text="\u2611 " + f["path"],
+                                 values=(pt(fmt_size(f["length"], 2)),))
+
+    def _mark(self, i):
+        self.tree.item(str(i), text=("\u2611 " if self.checked[i] else "\u2610 ") + self.info["files"][i]["path"])
+
+    def toggle(self, i):
+        self.checked[i] = not self.checked[i]
+        self._mark(i)
+        self.update_summary()
+
+    def on_click(self, ev):
+        iid = self.tree.identify_row(ev.y)
+        if iid and self.info:
+            self.toggle(int(iid))
+
+    def on_space(self, _e=None):
+        sel = self.tree.selection()
+        if sel and self.info:
+            self.toggle(int(sel[0]))
+        return "break"
+
+    def set_all(self, v):
+        if not self.info:
+            return
+        for i, f in enumerate(self.info["files"]):
+            if not f["pad"]:
+                self.checked[i] = v
+                self._mark(i)
+        self.update_summary()
+
+    def selected(self):
+        """(índices a partir de 1 dos arquivos marcados, total de bytes, total de arquivos reais)."""
+        files = self.info["files"]
+        sel = [i + 1 for i, f in enumerate(files) if not f["pad"] and self.checked[i]]
+        return sel, sum(files[i - 1]["length"] for i in sel), sum(1 for f in files if not f["pad"])
+
+    @staticmethod
+    def free_space(path):
+        p = os.path.abspath(os.path.expanduser(path or "."))
+        while p and not os.path.exists(p):
+            up = os.path.dirname(p)
+            if up == p:
+                break
+            p = up
+        try:
+            return shutil.disk_usage(p).free
+        except OSError:
+            return None
+
+    def update_summary(self):
+        if not self.info:
+            return
+        sel, size, n_real = self.selected()
+        self.sel_var.set(f"Marcados: {len(sel)} de {n_real} ({pt(fmt_size(size, 2))})")
+        free = self.free_space(self.folder_var.get())
+        if free is not None and size > free:
+            self.status_var.set(f"Atenção: o espaço livre nesta pasta ({pt(fmt_size(free, 2))}) é menor que o "
+                                f"tamanho marcado ({pt(fmt_size(size, 2))}).")
+        else:
+            self.status_var.set("")
+
+    # ---------- concluir ----------
+    def commit(self, start):
+        if not self.info:
+            return
+        info = self.info
+        sel, size, n_real = self.selected()
+        if not sel:
+            messagebox.showerror("Torrent", "Marque pelo menos um arquivo.", parent=self.win)
+            return
+        folder = os.path.abspath(os.path.expanduser(self.folder_var.get().strip() or ""))
+        if not self.folder_var.get().strip():
+            messagebox.showerror("Torrent", "Informe a pasta onde salvar.", parent=self.win)
+            return
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except OSError as ex:
+            messagebox.showerror("Erro", f"Não foi possível usar a pasta:\n{folder}\n\n{ex}", parent=self.win)
+            return
+        free = self.free_space(folder)
+        if free is not None and size + 64 * 1024 * 1024 > free:
+            messagebox.showerror("Espaço insuficiente", f"Precisa de {pt(fmt_size(size, 2))} e há "
+                                 f"{pt(fmt_size(free, 2))} livres em {folder}.", parent=self.win)
+            return
+        if self.app.torrent_dup(info["hash"]):
+            messagebox.showinfo("Torrent", "Este torrent já está na lista.", parent=self.win)
+            return
+        path = save_torrent_file(self.data, info["hash"])
+        torrent = {"hash": info["hash"], "name": info["name"], "file": path, "files": info["files"],
+                   "multi": info["multi"], "total": info["total"], "private": info["private"],
+                   "selected": None if len(sel) == n_real else sel}
+        cat = self.cat_var.get() if self.cat_var.get() in self.cats else "Geral"
+        d = TorrentDownload(self.magnet or magnet_for(info), folder, self.app.settings["conns"], None, torrent)
+        d.category, d.name = cat, info["name"]
+        d.status, d.queued = ("Na fila", False) if start else ("Pausado", True)
+        self.app.add_torrent_item(d)
+        s = self.app.settings
+        s["recent"] = ([folder] + [x for x in s["recent"] if x != folder])[:10]
+        save_cfg(s)
+        self.release_new_cats(keep=cat)
+        self.closed = True
+        self.win.destroy()
+
+    def cancel(self):
+        self.closed = True
+        self.cancel_evt.set()
+        self.release_new_cats()
+        try:
+            self.win.destroy()
+        except (tk.TclError, AttributeError):
+            pass
+
+
 class BatchDialog:
     """Adicionar vários downloads de uma vez (um endereço por linha)."""
 
@@ -4515,13 +5679,14 @@ class ComponentInstaller:
     """Baixa yt-dlp, Deno e ffmpeg para ~/.raio/bin (só Windows) mostrando o progresso."""
     LABEL = {"yt-dlp": "yt-dlp (extrai os vídeos dos sites)",
              "deno": "Deno (necessário para o YouTube)",
-             "ffmpeg": "ffmpeg (junta vídeo e áudio e converte para MP3/WAV)"}
+             "ffmpeg": "ffmpeg (junta vídeo e áudio e converte para MP3/WAV)",
+             "aria2": "aria2 (motor de torrent)"}
 
     def __init__(self, app, names, on_done=None):
         self.app, self.names, self.on_done = app, list(names), on_done
         self.q, self.cancel_flag = queue.Queue(), threading.Event()
         win = self.win = tk.Toplevel(app.root)
-        win.title("Instalando componentes de vídeo")
+        win.title("Instalando o motor de torrent" if list(names) == ["aria2"] else "Instalando componentes de vídeo")
         # uma janela "transient" de um pai escondido (bandeja ou modo --install-components) também some
         if app.root.winfo_viewable():
             win.transient(app.root)
@@ -4671,6 +5836,9 @@ class ComponentInstaller:
         elif name == "deno":
             self._extract(tmp, {"deno.exe": "deno.exe"})
             os.remove(tmp)
+        elif name == "aria2":
+            self._extract(tmp, {"aria2c.exe": "/aria2c.exe"})
+            os.remove(tmp)
         else:
             self._extract(tmp, {"ffmpeg.exe": "/bin/ffmpeg.exe", "ffprobe.exe": "/bin/ffprobe.exe"})
             os.remove(tmp)
@@ -4728,7 +5896,9 @@ class ComponentInstaller:
                     self.finished = True
                     self.win.destroy()
                     if ev[1]:
-                        messagebox.showinfo("Raio", "Componentes instalados.\nOs botões de vídeo já podem baixar.",
+                        messagebox.showinfo("Raio", "aria2 instalado.\nO Raio já pode baixar torrents."
+                                            if self.names == ["aria2"] else
+                                            "Componentes instalados.\nOs botões de vídeo já podem baixar.",
                                             parent=self.app.root)
                     elif ev[2] != "cancelado":
                         messagebox.showerror("Raio", f"Não foi possível instalar:\n{ev[2][:300]}", parent=self.app.root)
@@ -5171,7 +6341,7 @@ class AboutDialog:
         ttk.Button(lk, text="Pasta de dados", command=lambda: App._open(APP_DIR)).pack(side="left")
 
         ttk.Label(f, justify="left", wraplength=470, foreground="#555555",
-                  text="O Raio usa yt-dlp, FFmpeg e Deno (baixados para a pasta de dados do Raio), Pillow e pystray "
+                  text="O Raio usa yt-dlp, FFmpeg, Deno e aria2 (baixados para a pasta de dados do Raio quando você usa vídeo ou torrent), Pillow e pystray "
                        "(ícone na bandeja), truststore (certificados) e curl_cffi (conexão compatível com sites protegidos). Cada um deles segue a licença dos seus "
                        "autores.").pack(anchor="w", pady=(12, 0))
 
@@ -5357,6 +6527,7 @@ class OptionsDialog:
         self.build_downloads(nb)
         self.build_video(nb)
         self.build_smart(nb)
+        self.build_torrent(nb)
         self.build_speed(nb)
 
         bf = ttk.Frame(win)
@@ -5917,6 +7088,63 @@ class OptionsDialog:
                 pass       # a janela foi fechada durante o teste
         self.win.after(200, poll)
 
+    # ================= aba Torrent =================
+    def build_torrent(self, nb):
+        tc = self.app.settings["torrent"]
+        t = ttk.Frame(nb, padding=12)
+        nb.add(t, text="Torrent")
+        self.tr_on, self.tr_seed = tk.BooleanVar(value=tc["enabled"]), tk.BooleanVar(value=tc["seed"])
+        self.tr_ratio, self.tr_up = tk.StringVar(value=str(tc["seed_ratio"])), tk.StringVar(value=str(tc["upload_kbps"]))
+        self.tr_peers, self.tr_engine = tk.StringVar(value=str(tc["max_peers"])), tk.StringVar()
+        self.tr_assoc0 = torrent_assoc_get()
+        self.tr_assoc = tk.BooleanVar(value=self.tr_assoc0)
+
+        ttk.Checkbutton(t, text="Baixar torrents e links magnet com o Raio", variable=self.tr_on).pack(anchor="w")
+        ttk.Label(t, wraplength=540, justify="left", foreground="#555555",
+                  text="Para um link magnet ou arquivo .torrent o Raio mostra a lista de arquivos e você marca o que "
+                       "quer baixar. O download usa o aria2 (programa gratuito, baixado uma vez). Pausar, retomar, "
+                       "fila e limite de velocidade funcionam como nos outros downloads."
+                  ).pack(anchor="w", pady=(2, 8))
+
+        lf = ttk.LabelFrame(t, text="Motor de torrent (aria2)", padding=8)
+        lf.pack(fill="x")
+        ttk.Label(lf, textvariable=self.tr_engine, wraplength=420, justify="left").pack(side="left", fill="x", expand=True)
+        ttk.Button(lf, text="Instalar o aria2", command=self.install_aria2).pack(side="right")
+        self.refresh_engine_label()
+
+        lf2 = ttk.LabelFrame(t, text="Compartilhamento", padding=8)
+        lf2.pack(fill="x", pady=(10, 0))
+        ttk.Checkbutton(lf2, text="Continuar compartilhando (semear) depois de baixar", variable=self.tr_seed).pack(anchor="w")
+        for text, var in (("Parar de semear ao chegar na razão (enviado ÷ baixado):", self.tr_ratio),
+                          ("Limite de envio em KB/s (0 = sem limite):", self.tr_up),
+                          ("Máximo de conexões por torrent:", self.tr_peers)):
+            r = ttk.Frame(lf2)
+            r.pack(fill="x", pady=(4, 0))
+            ttk.Label(r, text=text).pack(side="left")
+            ttk.Entry(r, textvariable=var, width=8).pack(side="left", padx=6)
+
+        lf3 = ttk.LabelFrame(t, text="Windows", padding=8)
+        lf3.pack(fill="x", pady=(10, 0))
+        ttk.Checkbutton(lf3, text="Abrir links magnet e arquivos .torrent com o Raio", variable=self.tr_assoc).pack(anchor="w")
+        r = ttk.Frame(lf3)
+        r.pack(fill="x", pady=(4, 0))
+        ttk.Button(r, text="Abrir Aplicativos padrão do Windows", command=open_default_apps_settings).pack(side="left")
+        ttk.Label(lf3, wraplength=500, justify="left", foreground="#555555",
+                  text="Se outro programa de torrent já for o padrão, o Windows só passa a usar o Raio depois que você "
+                       "o escolher em Aplicativos padrão (para o tipo .torrent e o protocolo MAGNET)."
+                  ).pack(anchor="w", pady=(4, 0))
+
+    def refresh_engine_label(self):
+        exe = find_tool("aria2c")
+        self.tr_engine.set(f"aria2 instalado: {exe}" if exe else "aria2 ainda não instalado (o Raio oferece instalar quando "
+                                                                  "você adicionar o primeiro torrent).")
+
+    def install_aria2(self):
+        if find_tool("aria2c"):
+            messagebox.showinfo("Torrent", "O aria2 já está instalado.", parent=self.win)
+            return
+        ComponentInstaller(self.app, ["aria2"], on_done=self.refresh_engine_label)
+
     # ================= aba Velocidade =================
     def build_speed(self, nb):
         s = self.app.settings
@@ -6006,6 +7234,28 @@ class OptionsDialog:
         v["audio_formats"] = [i for i in AUDIO_PRESETS if self.v_aud[i].get()]
         v["video_cat"], v["audio_cat"] = self.v_vcat.get(), self.v_acat.get()
         v["ytdlp"], v["ffmpeg"] = self.v_ytdlp.get().strip(), self.v_ffmpeg.get().strip()
+
+        # torrent
+        tc = s["torrent"]
+        tc["enabled"], tc["seed"] = bool(self.tr_on.get()), bool(self.tr_seed.get())
+        for key, var, lo, hi, cast in (("seed_ratio", self.tr_ratio, 0.1, 100.0, float), ("upload_kbps", self.tr_up, 0, 1000000, int),
+                                       ("max_peers", self.tr_peers, 5, 500, int)):
+            try:
+                tc[key] = max(lo, min(hi, cast(var.get().replace(",", ".").strip())))
+            except ValueError:
+                var.set(str(tc[key]))
+        want = bool(self.tr_assoc.get())
+        if want != self.tr_assoc0:
+            err = torrent_assoc_set(want)
+            if err:
+                messagebox.showwarning("Torrent", f"Não consegui alterar a associação no Windows:\n{err}", parent=self.win)
+                self.tr_assoc.set(self.tr_assoc0)
+            else:
+                self.tr_assoc0 = want
+                if want:
+                    messagebox.showinfo("Torrent", "O Raio foi registrado para links magnet e arquivos .torrent.\n\n"
+                                        "Se o Windows ainda abrir outro programa, escolha o Raio em Aplicativos padrão "
+                                        "(botão desta aba).", parent=self.win)
 
         # classificação inteligente
         sm = s["smart"]
@@ -6446,6 +7696,7 @@ class App:
         item(t, None, "Adicionar novo download...", self.add_dialog, "Ctrl+N")
         item(t, None, "Adicionar download em lote...", self.batch_dialog)
         item(t, None, "Baixar playlist do YouTube...", self.playlist_dialog)
+        item(t, None, "Adicionar torrent (arquivo .torrent)...", self.add_torrent_file_dialog)
         item(t, None, "Adicionar da área de transferência", self.add_from_clipboard, "Ctrl+V")
         t.add_separator()
         item(t, None, "Exportar lista de downloads...", self.export_list)
@@ -6750,7 +8001,7 @@ class App:
             "data": time.strftime("%b %d %H:%M:%S %Y", time.localtime(d.last_try)) if d.last_try else "",
             "desc": d.description,
             "status": d.status + (f": {d.error[:40]}" if d.status == "Erro" and d.error else
-                                  f": {d.note}" if d.status == "Baixando" and d.note else ""),
+                                  f": {d.note}" if (d.status == "Baixando" or getattr(d, "seeding", False)) and d.note else ""),
             "pasta": d.folder,
             "url": d.url,
         }
@@ -6861,7 +8112,7 @@ class App:
     def load(self):
         try:
             with open(DB, encoding="utf-8") as f:
-                self.items = [(MediaDownload if d.get("media") else Download).from_dict(d) for d in json.load(f)]
+                self.items = [(TorrentDownload if d.get("torrent") else MediaDownload if d.get("media") else Download).from_dict(d) for d in json.load(f)]
         except Exception:
             self.items = []
         for d in self.items:   # itens de versões antigas não tinham categoria
@@ -6928,6 +8179,10 @@ class App:
         return True
 
     def open_info(self, url, headers=None, hint=""):
+        if is_magnet(url):
+            return self.open_torrent(magnet=url)
+        if is_torrent_url(url, hint):
+            return self.fetch_torrent_url(url, headers or {}, hint)
         InfoDialog(self, url, headers or {}, hint)
 
     def add_dialog(self, url=""):
@@ -6952,8 +8207,8 @@ class App:
 
         def ok(*_):
             u = v.get().strip()
-            if not u.lower().startswith(("http://", "https://")):
-                messagebox.showerror("Erro", "Informe uma URL válida (http/https).", parent=win)
+            if not u.lower().startswith(("http://", "https://", "magnet:?")):
+                messagebox.showerror("Erro", "Informe uma URL válida (http/https) ou um link magnet.", parent=win)
                 return
             win.destroy()
             if playlist_kind(u) == "playlist" or self.check_duplicate(u):
@@ -6968,6 +8223,85 @@ class App:
         e.select_range(0, "end")
 
     pl_jobs = None      # playlists em andamento (para o resumo no fim)
+
+    # ===== torrent =====
+    def torrent_ready(self, then):
+        """True se o aria2 já está instalado; senão oferece instalá-lo e, depois, continua com `then`."""
+        if find_tool("aria2c"):
+            return True
+        if messagebox.askyesno("Torrent", "Para baixar torrents o Raio usa o aria2, um programa gratuito e de código "
+                               "aberto (cerca de 4 MB, baixado do site oficial dele, github.com/aria2).\n\n"
+                               "Baixar e instalar agora?\n\nNa primeira vez, o Windows pode perguntar se o Raio pode "
+                               "usar a rede: permita.", parent=self.root):
+            ComponentInstaller(self, ["aria2"], on_done=lambda: then() if find_tool("aria2c") else None)
+        return False
+
+    def open_torrent(self, magnet="", data=None, name=""):
+        """Abre a janela "Adicionar torrent" para um link magnet ou para o conteúdo de um arquivo .torrent."""
+        if not self.settings["torrent"]["enabled"]:
+            messagebox.showinfo("Torrent", "O suporte a torrent está desligado em Opções > Torrent.", parent=self.root)
+            return
+        if not self.torrent_ready(lambda: self.open_torrent(magnet, data, name)):
+            return
+        TorrentDialog(self, magnet, data, name)
+
+    def open_torrent_file(self, path):
+        try:
+            if os.path.getsize(path) > (16 << 20):
+                raise OSError("o arquivo é grande demais para ser um .torrent")
+            with open(path, "rb") as f:
+                data = f.read()
+        except OSError as ex:
+            messagebox.showerror("Torrent", f"Não consegui abrir o arquivo:\n{path}\n\n{ex}", parent=self.root)
+            return
+        self.open_torrent(data=data, name=os.path.basename(path))
+
+    def add_torrent_file_dialog(self):
+        path = filedialog.askopenfilename(parent=self.root, title="Escolha o arquivo .torrent",
+                                          filetypes=[("Arquivos torrent", "*.torrent"), ("Todos os arquivos", "*.*")])
+        if path:
+            self.open_torrent_file(path)
+
+    def open_arg(self, a):
+        """Argumento de linha de comando / segunda instância: link magnet ou caminho de um .torrent."""
+        a = (a or "").strip().strip('"')
+        if is_magnet(a):
+            self.open_torrent(magnet=a)
+        elif is_torrent_name(a) and os.path.isfile(a):
+            self.open_torrent_file(a)
+
+    def fetch_torrent_url(self, url, headers, name=""):
+        """Baixa um .torrent de um endereço (pequeno) e abre a janela de escolha de arquivos."""
+        def work():
+            try:
+                data = b""
+                with http_open(req(url, headers or {}), 25) as r:
+                    while len(data) <= (16 << 20):
+                        chunk = r.read(65536)
+                        if not chunk:
+                            break
+                        data += chunk
+                if len(data) > (16 << 20):
+                    raise OSError("o arquivo é grande demais para ser um .torrent")
+                parse_torrent(data)             # confere antes de abrir a janela
+                TRAY_EVENTS.put(("torrent_data", data, name or os.path.basename(urllib.parse.urlparse(url).path)))
+            except Exception as ex:
+                TRAY_EVENTS.put(("torrent_fail", f"Não consegui baixar o arquivo .torrent:\n{ex}"))
+        threading.Thread(target=work, daemon=True).start()
+
+    def torrent_dup(self, h):
+        return next((d for d in self.items if isinstance(d, TorrentDownload) and d.torrent.get("hash") == h), None)
+
+    def add_torrent_item(self, d):
+        self.items.append(d)
+        self.save()
+
+    def resume_waiting_torrents(self):
+        """Depois de instalar o aria2: recoloca na fila os torrents que tinham falhado por falta dele."""
+        self._aria_asked = False
+        for d in self.items:
+            if isinstance(d, TorrentDownload) and d.status == "Erro" and "Falta o aria2" in d.error:
+                d.status, d.error, d.failed = "Na fila", "", False
 
     # ===== classificação inteligente =====
     def smart_label_to_category(self, label, create=True):
@@ -7334,6 +8668,8 @@ class App:
 
     def add_silent(self, url, headers, start, name=""):
         """Adiciona sem mostrar a janela 'Informação do arquivo' (pasta pela categoria, nome pelo servidor)."""
+        if is_magnet(url) or is_torrent_url(url, name):    # torrent sempre pergunta quais arquivos baixar
+            return self.open_info(url, headers, name)
         cats = self.settings["categories"]
         cat = self.pick_category(name or guess_name(url), url)
         return self.add(url, cats[cat]["folder"], self.settings["conns"], headers, category=cat, auto_cat=True,
@@ -7435,7 +8771,10 @@ class App:
             d.cancel()
             if delete_files and d.status == "Concluído" and d.path and os.path.exists(d.path):
                 try:
-                    os.remove(d.path)
+                    if isinstance(d, TorrentDownload):
+                        d.delete_content()           # só os arquivos deste torrent (pode ser uma pasta inteira)
+                    else:
+                        os.remove(d.path)
                 except OSError:
                     pass
             if d in self.items:
@@ -7551,14 +8890,19 @@ class App:
             c = self.root.clipboard_get()
         except tk.TclError:
             c = ""
-        urls = [l.strip() for l in c.splitlines() if l.strip().lower().startswith(("http://", "https://"))]
-        if not urls:
-            messagebox.showinfo("Raio", "Não há nenhum endereço (http/https) na área de transferência.",
+        urls = [l.strip() for l in c.splitlines()
+                if l.strip().lower().startswith(("http://", "https://", "magnet:?"))]
+        mags = [u for u in urls if is_magnet(u)]
+        urls = [u for u in urls if not is_magnet(u)]
+        for m in mags[:3]:
+            self.open_torrent(magnet=m)
+        if not urls and not mags:
+            messagebox.showinfo("Raio", "Não há nenhum endereço (http/https) nem link magnet na área de transferência.",
                                 parent=self.root)
         elif len(urls) == 1:
             if playlist_kind(urls[0]) == "playlist" or self.check_duplicate(urls[0]):
                 self.open_url(urls[0])
-        else:
+        elif urls:
             self.batch_dialog(urls)
         return "break"
 
@@ -7815,6 +9159,8 @@ class App:
             j = INBOX.get()
             if j.get("show"):   # segunda instância pediu para mostrar a janela
                 self.show_window()
+                for a in j.get("open") or []:
+                    self.open_arg(a)
                 continue
             if j.get("media"):   # botão "Baixar este vídeo" da extensão
                 try:
@@ -7971,6 +9317,14 @@ class App:
                     self.finish_install(ev[1], ev[2])
                 elif isinstance(ev, tuple) and ev[0] == "av":
                     self.show_av_result(ev[1], ev[2], ev[3])
+                elif isinstance(ev, tuple) and ev[0] == "torrent_data":
+                    self.open_torrent(data=ev[1], name=ev[2])
+                elif isinstance(ev, tuple) and ev[0] == "torrent_fail":
+                    messagebox.showerror("Torrent", ev[1], parent=self.root)
+                elif isinstance(ev, tuple) and ev[0] == "torrent_setup":
+                    if not getattr(self, "_aria_asked", False):      # um aviso só, mesmo com vários torrents falhando
+                        self._aria_asked = True
+                        self.torrent_ready(self.resume_waiting_torrents)
                 elif isinstance(ev, tuple) and ev[0] == "smart":
                     self.smart_event(*ev[1:])
                 elif isinstance(ev, tuple) and ev[0] == "smart_moved":
@@ -8123,17 +9477,18 @@ class App:
             t.start()
             t.join(2)
         for d in self.items:
-            if d.status == "Baixando":
+            if d.status == "Baixando" or getattr(d, "seeding", False):
                 d.pause()
         for d in self.items:
             if d.thread and d.thread.is_alive():
                 d.thread.join(timeout=3)
         self.save()
+        ARIA2.stop()
         self.root.destroy()
 
 
-COMPONENT_WEIGHT = {"yt-dlp": 20, "deno": 40, "ffmpeg": 190}      # tamanhos aproximados (MB): peso de cada um na barra
-COMPONENT_SHORT = {"yt-dlp": "yt-dlp", "deno": "Deno", "ffmpeg": "ffmpeg"}
+COMPONENT_WEIGHT = {"yt-dlp": 20, "deno": 40, "ffmpeg": 190, "aria2": 6}      # tamanhos aproximados (MB): peso de cada um na barra
+COMPONENT_SHORT = {"yt-dlp": "yt-dlp", "deno": "Deno", "ffmpeg": "ffmpeg", "aria2": "aria2"}
 
 
 def _progress_write(path, pct, text):
@@ -8336,7 +9691,8 @@ if __name__ == "__main__":
     if "--install-components" in sys.argv:   # antes do "já está rodando": o instalador pode rodar com o Raio aberto
         install_components_cli()
         sys.exit(0)
-    if already_running():   # já existe um Raio (provavelmente na bandeja): ele mostra a janela
+    open_args = [a for a in sys.argv[1:] if is_magnet(a) or is_torrent_name(a)]    # link magnet / arquivo .torrent
+    if already_running(open_args):   # já existe um Raio (provavelmente na bandeja): ele mostra a janela
         sys.exit(0)
     root = tk.Tk()
 
@@ -8346,6 +9702,8 @@ if __name__ == "__main__":
     root.report_callback_exception = _tk_error
     log(f"Raio iniciado (argumentos: {sys.argv[1:]}, executável: {sys.executable})")
     app = App(root)
+    if open_args:
+        root.after(1200, lambda: [app.open_arg(a) for a in open_args])
     if "--tray" in sys.argv:   # iniciado com o Windows: fica escondido na bandeja
         if app.tray:
             root.withdraw()

@@ -42,15 +42,33 @@ acontece **inteiramente no seu computador**: o Raio olha o nome do arquivo, o si
 7z, TAR, ISO), a lista de nomes de dentro do arquivo, sem extrair nada.
 
 Existe ainda uma opção de **IA online, desligada por padrão** (Opções > Classificação). Só se você ligá-la e informar a
-**sua própria chave** da API da Anthropic, o aplicativo envia diretamente à API da Anthropic (`api.anthropic.com`),
+**sua própria chave** de um serviço de IA à sua escolha (Anthropic, Google Gemini ou qualquer serviço no formato da OpenAI),
+o aplicativo envia diretamente a esse serviço (por exemplo, `api.anthropic.com` ou `generativelanguage.googleapis.com`),
 apenas para os downloads que as regras locais não souberem classificar:
 - o nome do arquivo e o domínio do site (não o endereço completo);
 - se você marcar essa opção separadamente, os nomes dos arquivos de dentro do compactado (até 40).
 
-O conteúdo dos arquivos nunca é enviado. Nada passa por servidores do desenvolvedor, e as consultas são cobradas na sua
-conta da Anthropic. A chave fica salva no arquivo de configurações do aplicativo, no seu computador. O tratamento dos
-dados enviados à API segue a política de privacidade da Anthropic. A **extensão do navegador não participa** dessa
-função e continua não enviando nada a servidores externos.
+Se você usar uma IA **no seu próprio computador** (como o Ollama), nada sai da sua máquina.
+
+Para ver o que há dentro de um compactado antes de baixá-lo (opção "Espiar dentro do compactado no servidor", ligada por
+padrão), o aplicativo faz alguns pedidos parciais (HTTP Range, poucas centenas de KB no total) ao **mesmo servidor de onde você
+está baixando o arquivo**, e não a terceiros. Isso pode ser desligado em Opções > Classificação.
+
+O conteúdo dos arquivos nunca é enviado. Nada passa por servidores do desenvolvedor, e as consultas são cobradas (quando
+houver cobrança) na sua conta no serviço escolhido. A chave fica salva no arquivo de configurações do aplicativo, no seu
+computador. O tratamento dos dados enviados segue a política de privacidade do serviço escolhido: por exemplo, nos planos
+gratuitos do Google Gemini o conteúdo enviado pode ser usado para melhorar os produtos do Google. A **extensão do navegador
+não participa** dessa função e continua não enviando nada a servidores externos.
+
+### Torrent
+Para baixar torrents e links magnet, o aplicativo usa o **aria2** (programa de código aberto), que ele baixa do site oficial
+(`github.com/aria2`) só quando você pede, e controla apenas dentro do seu computador (`127.0.0.1`, com uma senha aleatória a
+cada abertura). Pela própria natureza do protocolo BitTorrent, **o seu endereço IP fica visível para os outros participantes
+do torrent e para os trackers**, e a rede distribuída (DHT) é consultada para encontrar quem compartilha o arquivo. Nada disso
+passa por servidores do desenvolvedor. O Raio guarda no seu computador uma cópia do arquivo `.torrent` (na pasta de dados do
+aplicativo) para poder retomar o download. Por padrão o aplicativo **não semeia** depois de baixar; isso pode ser mudado em
+Opções > Torrent. A extensão do navegador apenas entrega ao aplicativo o endereço dos arquivos `.torrent` que você baixar,
+como faz com qualquer outro tipo de arquivo, e continua sem enviar nada a servidores externos.
 
 ## Permissões do navegador e por que são necessárias
 - **downloads:** detectar um download iniciado no navegador, cancelá-lo e entregá-lo ao Raio.
