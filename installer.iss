@@ -108,38 +108,45 @@ type
 var
   CompFile, CompDir, CompLastText: String;
   CompLastPct: Integer;
-  CompPage: TInputOptionWizardPage;
+  CompPage: TOutputMsgWizardPage;
+  RejectButton: TNewButton;
 
 // ===== Componentes obrigatórios: o usuário aceita ou a instalação é cancelada =====
+procedure RejectClick(Sender: TObject);
+begin
+  // o Inno só aceita fechar com o botão Cancelar visível; ele mesmo pergunta se é para sair da instalação
+  WizardForm.CancelButton.Visible := True;
+  WizardForm.Close;
+  WizardForm.CancelButton.Visible := False;
+end;
+
 procedure InitializeWizard;
 begin
-  CompPage := CreateInputOptionPage(wpSelectTasks,
+  CompPage := CreateOutputMsgPage(wpSelectTasks,
     'Componentes necessários', 'O Raio precisa deles para baixar vídeos e torrents',
     'Ao aceitar, o instalador:' + #13#10 + #13#10 +
     '- baixa da internet o yt-dlp, o Deno e o ffmpeg, para vídeos (cerca de 250 MB);' + #13#10 +
     '- baixa o aria2, para torrents e links magnet (cerca de 6 MB);' + #13#10 +
     '- libera o aria2 no firewall em redes privadas e bloqueia conexões de entrada em redes públicas.' + #13#10 + #13#10 +
-    'São programas gratuitos de terceiros, cada um com a própria licença. Se você rejeitar, o Raio não será instalado.',
-    True, False);
-  CompPage.Add('Aceito');
-  CompPage.Add('Rejeito');
-  // instalação silenciosa não tem quem responda: segue como aceita (como antes, em que já vinham marcados)
-  if WizardSilent then
-    CompPage.Values[0] := True;
+    'São programas gratuitos de terceiros, cada um com a própria licença. Se você rejeitar, o Raio não será instalado.');
+  // o botão Rejeitar ocupa o lugar do Cancelar, só nesta tela
+  RejectButton := TNewButton.Create(WizardForm);
+  RejectButton.Parent := WizardForm.CancelButton.Parent;
+  RejectButton.SetBounds(WizardForm.CancelButton.Left, WizardForm.CancelButton.Top,
+    WizardForm.CancelButton.Width, WizardForm.CancelButton.Height);
+  RejectButton.Anchors := WizardForm.CancelButton.Anchors;
+  RejectButton.Caption := '&Rejeitar';
+  RejectButton.OnClick := @RejectClick;
+  RejectButton.Visible := False;
 end;
 
-function NextButtonClick(CurPageID: Integer): Boolean;
+procedure CurPageChanged(CurPageID: Integer);
 begin
-  Result := True;
-  if CurPageID <> CompPage.ID then
-    Exit;
-  if CompPage.Values[0] then
-    Exit;
-  Result := False;
-  if CompPage.Values[1] then
-    WizardForm.Close      // o próprio Inno pergunta se é para sair mesmo da instalação
-  else
-    MsgBox('Escolha "Aceito" ou "Rejeito" para continuar.', mbInformation, MB_OK);
+  RejectButton.Visible := CurPageID = CompPage.ID;
+  WizardForm.CancelButton.Visible := not RejectButton.Visible and (CurPageID <> wpFinished);
+  // nas outras telas o próprio Inno repõe o texto do botão (Avançar, Instalar, Concluir)
+  if CurPageID = CompPage.ID then
+    WizardForm.NextButton.Caption := '&Aceitar';
 end;
 
 function PeekMessage(var lpMsg: TMsgRec; hWnd: LongWord; wMsgFilterMin, wMsgFilterMax, wRemoveMsg: LongWord): LongInt;
