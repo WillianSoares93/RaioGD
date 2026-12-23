@@ -24,6 +24,11 @@ const ICONS_ON = { 16: "icons/16.png", 32: "icons/32.png", 48: "icons/48.png", 1
 const ICONS_OFF = { 16: "icons/16-off.png", 32: "icons/32-off.png", 48: "icons/48-off.png", 128: "icons/128-off.png" };
 async function refreshBadge() {
   const on = await isEnabled();
+  if (!siteAccess) {
+    badge("!", "#d93025");
+    Promise.resolve(chrome.action.setTitle({ title: "Raio: clique para permitir o acesso aos sites" })).catch(() => {});
+    return;
+  }
   badge(on ? "" : "OFF");
   Promise.resolve(chrome.action.setIcon({ path: on ? ICONS_ON : ICONS_OFF })).catch(() => {});
   Promise.resolve(chrome.action.setTitle({
@@ -33,8 +38,26 @@ async function refreshBadge() {
 }
 refreshBadge();
 
+// No Firefox o acesso aos sites pode ser retirado pelo usuário: sem ele não há captura nem cookies. O pedido só é
+// aceito dentro do próprio clique (sem "await" antes), por isso o estado fica guardado aqui.
+const ALL_SITES = { origins: ["<all_urls>"] };
+let siteAccess = true;
+function checkSiteAccess() {
+  if (!chrome.permissions) return;
+  chrome.permissions.contains(ALL_SITES).then((ok) => { siteAccess = ok; return refreshBadge(); }).catch(() => {});
+}
+if (chrome.permissions) {
+  chrome.permissions.onAdded.addListener(checkSiteAccess);
+  chrome.permissions.onRemoved.addListener(checkSiteAccess);
+  checkSiteAccess();
+}
+
 // Clique no ícone: liga/desliga a captura
 chrome.action.onClicked.addListener(async () => {
+  if (!siteAccess) {
+    chrome.permissions.request(ALL_SITES).then(checkSiteAccess, () => {});
+    return;
+  }
   await chrome.storage.local.set({ enabled: !(await isEnabled()) });
   refreshBadge();
 });
@@ -122,7 +145,9 @@ chrome.webRequest.onSendHeaders.addListener((d) => {
     pendingHdr.set(d.requestId, h);
     setTimeout(() => pendingHdr.delete(d.requestId), 60000);
   }
-}, { urls: ["http://*/*", "https://*/*"], types: ["media", "xmlhttprequest", "other"] }, ["requestHeaders", "extraHeaders"]);
+}, { urls: ["http://*/*", "https://*/*"], types: ["media", "xmlhttprequest", "other"] },
+// "extraHeaders" só existe no Chromium (o Firefox já entrega todos os cabeçalhos e recusa a opção)
+["requestHeaders", chrome.webRequest.OnSendHeadersOptions?.EXTRA_HEADERS].filter(Boolean));
 
 let sniffSeq = 0;
 let sniffQueue = Promise.resolve();
@@ -237,8 +262,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 });
 
 // Retorna true se o Raio aceitou o link. 409 = Raio ignorou (filtros/teclas): o navegador baixa normalmente.
-async function sendToPyDM(url, referrer, extra) {
-  const cookies = await chrome.cookies.getAll({ url });
+async function sendToPyDM(url, referrer, extra, storeId) {
+  // storeId: no Firefox, o "contêiner" do download (cada um tem os próprios cookies)
+  const cookies = await chrome.cookies.getAll(storeId ? { url, storeId } : { url });
   const cookie = cookies.map(c => `${c.name}=${c.value}`).join("; ");
   const r = await fetch(API + "/add", {
     method: "POST",
@@ -266,7 +292,7 @@ async function handOverToRaio(item) {
     const url = item.finalUrl || item.url;
     if (!/^https?:/i.test(url)) return false;          // ignora blob:, data:, file:
     const filename = (item.filename || "").split(/[\\/]/).pop();
-    return await sendToPyDM(url, item.referrer, { mods, filename, mime: item.mime || "" });
+    return await sendToPyDM(url, item.referrer, { mods, filename, mime: item.mime || "" }, item.cookieStoreId);
   } catch (e) {
     return false;
   }
@@ -277,7 +303,8 @@ async function dropBrowserDownload(id) {
   try { await chrome.downloads.erase({ id }); } catch (e) {}
 }
 
-chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+// (só o Chromium tem este evento; o Firefox usa o onCreated, mais abaixo)
+chrome.downloads.onDeterminingFilename?.addListener((item, suggest) => {
   if (item.byExtensionId) return;                      // downloads feitos por extensões seguem normalmente
   handledDownloads.add(item.id);
   setTimeout(() => handledDownloads.delete(item.id), 120000);
@@ -288,9 +315,24 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
   return true;                                         // resposta assíncrona
 });
 
-// Plano B: se o onDeterminingFilename não chegou a avisar (não deveria acontecer), trata como antes.
+// Firefox: não dá para segurar o download antes de ele existir. Ele é pausado assim que aparece, oferecido ao Raio e
+// então cancelado (o Raio assumiu) ou retomado (o Raio recusou ou está fechado).
+async function takeFromFirefox(item) {
+  if (item.byExtensionId || item.state !== "in_progress" || !(await isEnabled())) return;
+  if (!/^https?:/i.test(item.url)) return;
+  let paused = false;
+  try { await chrome.downloads.pause(item.id); paused = true; } catch (e) {}
+  if (await handOverToRaio(item)) {
+    await dropBrowserDownload(item.id);
+  } else if (paused) {
+    try { await chrome.downloads.resume(item.id); } catch (e) {}
+  }
+}
+
+// No Chromium, é o plano B: se o onDeterminingFilename não chegou a avisar (não deveria acontecer), trata como antes.
 chrome.downloads.onCreated.addListener((item) => {
   if (item.byExtensionId) return;
+  if (!chrome.downloads.onDeterminingFilename) return takeFromFirefox(item);
   setTimeout(async () => {
     if (handledDownloads.has(item.id)) return;
     const [cur] = await chrome.downloads.search({ id: item.id }).catch(() => []);
