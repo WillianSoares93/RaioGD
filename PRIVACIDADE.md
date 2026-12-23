@@ -2,7 +2,7 @@
 
 Última atualização: 12 de dezembro de 2026
 
-Esta política descreve como a extensão **Raio - Integração com o navegador** (para Google Chrome e Microsoft Edge) trata
+Esta política descreve como a extensão **Raio - Integração com o navegador** (para Google Chrome, Microsoft Edge, Mozilla Firefox e compatíveis) trata
 informações. A extensão é parte do **Raio Gerenciador de Downloads**, aplicativo instalado no seu computador.
 
 ## O que a extensão faz
@@ -19,7 +19,15 @@ envia ao aplicativo Raio:
   que você usa no navegador, como em links que exigem login;
 - quais teclas modificadoras (Ctrl, Alt, Shift) estavam pressionadas no último clique, para o recurso de impedir ou
   forçar a captura. O conteúdo digitado não é lido nem enviado;
-- os endereços dos vídeos presentes na página, para listar as qualidades disponíveis.
+- os endereços dos vídeos presentes na página, para listar as qualidades disponíveis;
+- quando você baixa uma mídia detectada na rede, os cabeçalhos de autorização que a própria página usou para pedi-la
+  (`Authorization`, `Origin` e `X-...`), porque alguns sites só entregam o arquivo com eles.
+
+## Detecção de vídeos e áudios na rede
+Com a captura ligada, a extensão observa os pedidos de mídia feitos pelas páginas (endereço, tipo, tamanho e os cabeçalhos
+de autorização citados acima) para oferecer o download em sites que não são reconhecidos de outra forma. Essa lista fica na
+memória do navegador, separada por aba, e é apagada quando a página muda ou a aba é fechada. Nada é enviado ao Raio enquanto
+você não escolher baixar um item.
 
 ## Para onde vão os dados
 **Somente para o aplicativo Raio, no seu próprio computador**, por uma conexão local (`127.0.0.1`, porta 9614). A extensão
@@ -29,7 +37,7 @@ não são usados para avaliar crédito ou empréstimos.
 
 ## O que fica salvo
 No próprio navegador, a extensão guarda apenas se a captura está ligada ou desligada e a configuração do menu de clique
-direito. Ela não mantém histórico de downloads, de endereços nem de cookies.
+direito. Além da lista temporária de mídias descrita acima, ela não mantém histórico de downloads, de endereços nem de cookies.
 
 ## O aplicativo Raio
 O download em si é feito pelo aplicativo Raio, que se conecta aos sites dos arquivos que você escolheu. O aplicativo guarda
@@ -66,14 +74,15 @@ Para baixar torrents e links magnet, o aplicativo usa o **aria2** (programa de c
 cada abertura). Pela própria natureza do protocolo BitTorrent, **o seu endereço IP fica visível para os outros participantes
 do torrent e para os trackers**, e a rede distribuída (DHT) é consultada para encontrar quem compartilha o arquivo. Nada disso
 passa por servidores do desenvolvedor. O Raio guarda no seu computador uma cópia do arquivo `.torrent` (na pasta de dados do
-aplicativo) para poder retomar o download. Por padrão o aplicativo **não semeia** depois de baixar; isso pode ser mudado em
-Opções > Torrent. A extensão do navegador apenas entrega ao aplicativo o endereço dos arquivos `.torrent` que você baixar,
+aplicativo) para poder retomar o download. O aplicativo **não compartilha** os arquivos depois de baixar e, durante o download, limita o envio
+a cerca de 1 KB/s. A extensão do navegador apenas entrega ao aplicativo o endereço dos arquivos `.torrent` que você baixar,
 como faz com qualquer outro tipo de arquivo, e continua sem enviar nada a servidores externos.
 
 ## Permissões do navegador e por que são necessárias
 - **downloads:** detectar um download iniciado no navegador, cancelá-lo e entregá-lo ao Raio.
 - **cookies** e **acesso a todos os sites:** ler os cookies do site de origem do arquivo (que pode ser qualquer site) e
   mostrar o botão de vídeo em qualquer página com vídeo.
+- **webRequest:** detectar os vídeos e áudios que a página pede, como descrito em "Detecção de vídeos e áudios na rede".
 - **contextMenus:** o item "Baixar com o Raio" no clique direito.
 - **storage:** guardar as configurações locais acima.
 - **alarms:** atualizar o menu de clique direito a cada minuto, conforme as opções do aplicativo.

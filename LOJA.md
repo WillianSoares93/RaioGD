@@ -37,6 +37,8 @@ escolhe baixar.
 
 **Justificativa das permissões**
 - `downloads`: detectar um download iniciado no navegador, cancelá-lo e entregá-lo ao Raio.
+- `webRequest`: detectar os vídeos/áudios que a página pede (só observa, não altera nem bloqueia) e os cabeçalhos
+  de autorização necessários para baixá-los.
 - `cookies`: ler os cookies do site do arquivo para o Raio baixar com a mesma sessão (links que exigem login).
 - `contextMenus`: item "Baixar com o Raio" no clique direito.
 - `storage`: guardar localmente se a captura está ligada e a configuração do menu.
@@ -69,3 +71,11 @@ Num Windows limpo (máquina virtual): instale o Raio, abra o Chrome, confirme o 
 arquivo `.zip` de um site e veja se o Raio captura. Repita no Edge. Desinstale o Raio e abra o navegador: a extensão
 deve sumir. Se o usuário remover a extensão pela interface do navegador, ela entra numa lista de bloqueio e o
 instalador não consegue reinstalá-la sozinho; nesse caso use o botão da loja no diálogo do app.
+
+## Firefox (addons.mozilla.org)
+
+1. Gere os pacotes: `python tools/empacotar_extensao.py` (ou baixe o artefato `Raio-Extensao` do GitHub Actions).
+2. Em https://addons.mozilla.org/developers/ envie o `Raio-Extensao-Firefox-<versão>.zip`.
+3. Informe a mesma política de privacidade. Os dados declarados já estão no manifest do pacote.
+4. Para testar sem assinar: `about:debugging` > Este Firefox > Carregar extensão temporária > escolha o zip.
+   A extensão temporária some quando o Firefox é fechado.
