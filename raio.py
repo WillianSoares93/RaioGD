@@ -8873,8 +8873,10 @@ class App:
                 messagebox.showerror("Erro", "Informe uma URL válida (http/https) ou um link magnet.", parent=win)
                 return
             win.destroy()
-            if playlist_kind(u) == "playlist" or self.check_duplicate(u):
+            if playlist_kind(u) == "playlist":
                 self.open_url(u)
+            else:
+                self.check_duplicate(u, lambda: self.open_url(u))
 
         ttk.Button(f, text="OK", command=ok).grid(row=2, column=0, sticky="e", pady=(8, 0), padx=4)
         ttk.Button(f, text="Cancelar", command=win.destroy).grid(row=2, column=1, sticky="w",
@@ -9164,14 +9166,11 @@ class App:
         """Abre o fluxo certo para um endereço: playlist do YouTube (janela da playlist) ou arquivo comum."""
         kind = playlist_kind(url)
         if kind == "video+playlist":
-            r = messagebox.askyesnocancel("Playlist do YouTube",
-                                          "Este vídeo faz parte de uma playlist.\n\n"
-                                          "Sim = baixar a playlist completa\nNão = baixar só este vídeo",
-                                          parent=self.root)
-            if r is None:
-                return
-            kind = "playlist" if r else ""
-        if kind:
+            self.ask_front(("playlist", url), "Playlist do YouTube",
+                           "Este vídeo faz parte de uma playlist. O que você quer baixar?",
+                           [("Playlist completa", lambda: self.open_playlist(url, headers)),
+                            ("Só este vídeo", lambda: self.open_info(url, headers)), ("Cancelar", None)])
+        elif kind:
             self.open_playlist(url, headers)
         else:
             self.open_info(url, headers)
@@ -9254,8 +9253,8 @@ class App:
             ok = sum(d.status == "Concluído" for d in items)
             msg = f"Playlist \"{info['title']}\":\n{ok} de {len(items)} faixa(s) baixada(s)" + \
                   (f"; {len(items) - ok} com erro (veja a coluna Status)." if ok < len(items) else ".")
-            if messagebox.askyesno("Playlist concluída", msg + "\n\nAbrir a pasta?", parent=self.root):
-                self._open(info["folder"])
+            self.ask_front(("done", job), "Playlist concluída", msg + "\n\nAbrir a pasta?",
+                           [("Sim", lambda folder=info["folder"]: self._open(folder)), ("Não", None)])
 
     def add_media(self, m):
         """Coloca na lista um vídeo/áudio escolhido no painel da extensão."""
@@ -9314,19 +9313,47 @@ class App:
         self.bridge = start_bridge()
         return bool(self.bridge)
 
-    def check_duplicate(self, url):
-        """Aplica a opção 'Se um link duplicado for adicionado'. True = pode adicionar."""
+    def ask_front(self, key, title, text, buttons):
+        """Pergunta que NÃO trava o Raio. As janelas do messagebox param a fila até serem respondidas e podem nascer
+        escondidas com o Raio na bandeja; esta fica na frente de tudo e os outros downloads continuam chegando.
+        buttons: [(rótulo, função ou None)]. A mesma pergunta (key) não é aberta duas vezes."""
+        asks = self.__dict__.setdefault("asks", {})
+        if key in asks:
+            center_front(asks[key], keep_top=True)
+            asks[key].bell()
+            return
+        win = asks[key] = tk.Toplevel(self.root)
+        win.title(title)
+        win.resizable(False, False)
+
+        def choose(action):
+            asks.pop(key, None)
+            win.destroy()
+            if action:
+                action()
+
+        f = ttk.Frame(win, padding=16)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, text=text, wraplength=420, justify="left").pack(anchor="w")
+        row = ttk.Frame(f)
+        row.pack(anchor="e", pady=(14, 0))
+        for label, action in buttons:
+            ttk.Button(row, text=label, command=lambda a=action: choose(a)).pack(side="left", padx=4)
+        win.protocol("WM_DELETE_WINDOW", lambda: choose(None))
+        win.bind("<Escape>", lambda _e: choose(None))
+        center_front(win, offset=24 * (len(asks) - 1), keep_top=True)
+        win.bell()
+
+    def check_duplicate(self, url, proceed):
+        """Aplica a opção 'Se um link duplicado for adicionado' e chama proceed() se for para adicionar."""
         dup = next((d for d in self.items if d.url == url), None)
-        if not dup:
-            return True
         act = self.settings["dup_action"]
-        if act == "ignore":
-            return False
-        if act == "rename":
-            return True
-        return messagebox.askyesno("Link duplicado",
-                                   f"Este endereço já está na lista:\n\n{dup.name or guess_name(url)}\n\n"
-                                   "Adicionar mesmo assim?", parent=self.root)
+        if not dup or act == "rename":
+            proceed()
+        elif act != "ignore":
+            self.ask_front(("dup", url), "Link duplicado",
+                           f"Este endereço já está na lista:\n\n{dup.name or guess_name(url)}\n\nAdicionar mesmo assim?",
+                           [("Sim", proceed), ("Não", None)])
 
     def add_silent(self, url, headers, start, name=""):
         """Adiciona sem mostrar a janela 'Informação do arquivo' (pasta pela categoria, nome pelo servidor)."""
@@ -9339,12 +9366,13 @@ class App:
 
     def on_new_link(self, url, headers, name=""):
         """Link vindo do navegador: mostra a janela de informação ou adiciona direto, conforme as Opções."""
-        if not self.check_duplicate(url):
-            return
-        if self.settings["show_start"]:
-            self.open_info(url, headers, name)
-        else:
-            self.add_silent(url, headers, start=not self.settings["start_queue_only"], name=name)
+        def proceed():
+            if self.settings["show_start"]:
+                self.open_info(url, headers, name)
+            else:
+                self.add_silent(url, headers, start=not self.settings["start_queue_only"], name=name)
+
+        self.check_duplicate(url, proceed)
 
     def scan_file(self, d):
         """Verificação contra vírus (programa externo) depois que o download termina."""
@@ -9562,8 +9590,10 @@ class App:
             messagebox.showinfo("Raio", "Não há nenhum endereço (http/https) nem link magnet na área de transferência.",
                                 parent=self.root)
         elif len(urls) == 1:
-            if playlist_kind(urls[0]) == "playlist" or self.check_duplicate(urls[0]):
+            if playlist_kind(urls[0]) == "playlist":
                 self.open_url(urls[0])
+            else:
+                self.check_duplicate(urls[0], lambda: self.open_url(urls[0]))
         elif urls:
             self.batch_dialog(urls)
         return "break"
@@ -9924,14 +9954,13 @@ class App:
             return
         log(f"Área de transferência: link detectado {c[:120]}")
         if playlist_kind(c) == "playlist":    # playlist: sempre abre a janela da playlist (escolher faixas e formato)
-            if messagebox.askyesno("Raio", f"Baixar esta playlist do YouTube?\n\n{c[:100]}"):
-                self.open_playlist(c)
+            self.ask_front(("clip", c), "Raio", f"Baixar esta playlist do YouTube?\n\n{c[:100]}",
+                           [("Sim", lambda: self.open_playlist(c)), ("Não", None)])
         elif self.settings["clip_auto"]:   # início automático, sem perguntar
-            if self.check_duplicate(c):
-                self.add_silent(c, {}, True)
-        elif messagebox.askyesno("Raio", f"Baixar este link?\n\n{c[:100]}"):
-            if self.check_duplicate(c):
-                self.open_info(c)
+            self.check_duplicate(c, lambda: self.add_silent(c, {}, True))
+        else:
+            self.ask_front(("clip", c), "Raio", f"Baixar este link?\n\n{c[:100]}",
+                           [("Sim", lambda: self.check_duplicate(c, lambda: self.open_info(c))), ("Não", None)])
 
     def watch_clipboard(self):
         try:
