@@ -11,6 +11,7 @@
 #define EdgeExtId ""
 #define ChromeUpdateUrl "https://clients2.google.com/service/update2/crx"
 #define EdgeUpdateUrl "https://edge.microsoft.com/extensionwebstorebase/v1/crx"
+#define FirefoxAddonUrl "https://addons.mozilla.org/pt-BR/firefox/addon/raiogd/"
 #if ChromeExtId != "" || EdgeExtId != ""
   #define HasStore
 #endif
@@ -72,8 +73,8 @@ Root: HKLM64; Subkey: "Software\Microsoft\Edge\Extensions\{#ChromeExtId}"; Value
 #endif
 
 [Messages]
-brazilianportuguese.FinishedLabel=O [name] foi instalado.%n%nPara terminar a integração com o navegador: abra o Chrome ou o Edge e, quando aparecer o aviso "Extensão adicionada", clique em "Ativar extensão". Se o navegador já estava aberto, feche-o e abra de novo.
-brazilianportuguese.FinishedLabelNoIcons=O [name] foi instalado.%n%nPara terminar a integração com o navegador: abra o Chrome ou o Edge e, quando aparecer o aviso "Extensão adicionada", clique em "Ativar extensão". Se o navegador já estava aberto, feche-o e abra de novo.
+brazilianportuguese.FinishedLabel=O [name] foi instalado.%n%nPara terminar a integração com o navegador: abra o Chrome ou o Edge e, quando aparecer o aviso "Extensão adicionada", clique em "Ativar extensão". Se o navegador já estava aberto, feche-o e abra de novo.%n%nNo Firefox, clique em "Adicionar ao Firefox" na página que vai abrir.
+brazilianportuguese.FinishedLabelNoIcons=O [name] foi instalado.%n%nPara terminar a integração com o navegador: abra o Chrome ou o Edge e, quando aparecer o aviso "Extensão adicionada", clique em "Ativar extensão". Se o navegador já estava aberto, feche-o e abra de novo.%n%nNo Firefox, clique em "Adicionar ao Firefox" na página que vai abrir.
 #endif
 
 [Run]
@@ -86,9 +87,28 @@ Filename: "{cmd}"; Parameters: "/c set PYINSTALLER_RESET_ENVIRONMENT=1&&start ""
 ; com os IDs, o navegador já instala sozinho; o passo a passo fica como alternativa (outros navegadores, ou se o usuário ignorou o aviso)
 Filename: "{cmd}"; Parameters: "/c set PYINSTALLER_RESET_ENVIRONMENT=1&&start """" ""{app}\Raio.exe"" --install-extension"; Description: "Ver o passo a passo da extensão (outros navegadores)"; Flags: runhidden runasoriginaluser nowait postinstall skipifsilent unchecked
 #endif
+Filename: "{code:FirefoxPath}"; Parameters: "{#FirefoxAddonUrl}"; Description: "Adicionar a extensão ao Firefox (abre a página no navegador)"; Flags: runasoriginaluser nowait postinstall skipifsilent; Check: HasFirefox
 Filename: "{cmd}"; Parameters: "/c set PYINSTALLER_RESET_ENVIRONMENT=1&&start """" ""{app}\Raio.exe"""; Description: "Abrir o Raio"; Flags: runhidden runasoriginaluser nowait postinstall skipifsilent
 
 [Code]
+// ===== Firefox: não aceita extensão sugerida por instalador; abrimos a página dela para o usuário adicionar =====
+function FirefoxPath(Param: String): String;
+var
+  Key: String;
+begin
+  Key := 'Software\Microsoft\Windows\CurrentVersion\App Paths\firefox.exe';
+  if not RegQueryStringValue(HKCU, Key, '', Result) then
+    if not RegQueryStringValue(HKLM, Key, '', Result) then
+      if not RegQueryStringValue(HKLM32, Key, '', Result) then
+        Result := '';
+  Result := RemoveQuotes(Result);
+end;
+
+function HasFirefox: Boolean;
+begin
+  Result := FileExists(FirefoxPath(''));
+end;
+
 // ===== Aviso ao instalar uma versão mais antiga por cima de uma mais nova =====
 function InitializeSetup: Boolean;
 var
