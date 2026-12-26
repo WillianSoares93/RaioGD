@@ -89,6 +89,27 @@ Filename: "{cmd}"; Parameters: "/c set PYINSTALLER_RESET_ENVIRONMENT=1&&start ""
 Filename: "{cmd}"; Parameters: "/c set PYINSTALLER_RESET_ENVIRONMENT=1&&start """" ""{app}\Raio.exe"""; Description: "Abrir o Raio"; Flags: runhidden runasoriginaluser nowait postinstall skipifsilent
 
 [Code]
+// ===== Aviso ao instalar uma versão mais antiga por cima de uma mais nova =====
+function InitializeSetup: Boolean;
+var
+  Installed: String;
+  OldV, NewV: Int64;
+begin
+  Result := True;
+  // sem AppId no [Setup], a chave de desinstalação usa o AppName
+  if not RegQueryStringValue(HKA, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\Raio Gerenciador de Downloads_is1',
+      'DisplayVersion', Installed) then
+    Exit;
+  if not StrToVersion(Installed, OldV) or not StrToVersion('{#SetupSetting("AppVersion")}', NewV) then
+    Exit;
+  if ComparePackedVersion(NewV, OldV) >= 0 then
+    Exit;
+  // "Não" é o padrão (e a resposta nas instalações silenciosas com as mensagens suprimidas)
+  Result := SuppressibleMsgBox('Você já tem uma versão mais nova do Raio (' + Installed + ').' + #13#10 + #13#10 +
+    'Deseja mesmo instalar a versão anterior ({#SetupSetting("AppVersion")})?',
+    mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES;
+end;
+
 // ===== Componentes de vídeo: baixados com o andamento na própria tela de instalação =====
 // O instalador inicia "Raio.exe --install-components" (como o usuário que abriu o instalador, sem janela) e fica num
 // laço que (1) processa as mensagens da janela, para ela continuar respondendo (arrastar, minimizar), (2) lê
