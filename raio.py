@@ -6929,18 +6929,24 @@ def fetch_update():
         return newer_release(json.loads(resp.read(1 << 20).decode("utf-8")), APP_VERSION)
 
 
-def download_update(info):
+def download_update(info, progress=None, cancel=None):
     """Baixa o instalador para uma pasta temporária e só o entrega se o SHA-256 conferir."""
     import tempfile
     path = os.path.join(tempfile.mkdtemp(prefix="raio-atualizacao-"), "Raio-Setup.exe")
     digest = hashlib.sha256()
     with http_open(req(info["url"]), 30) as resp, open(path, "wb") as f:
+        total, done = int(getattr(resp, "headers", {}).get("Content-Length") or 0), 0
         while True:
+            if cancel is not None and cancel.is_set():
+                raise InterruptedError("cancelado")
             chunk = resp.read(1 << 16)
             if not chunk:
                 break
             digest.update(chunk)
             f.write(chunk)
+            done += len(chunk)
+            if progress:
+                progress(done, total)
     if digest.hexdigest() != info["sha256"]:
         os.remove(path)
         raise ValueError("o arquivo baixado não confere com o publicado")
@@ -6949,7 +6955,7 @@ def download_update(info):
 
 # ===================== Ajuda > Sobre =====================
 APP_NAME = "Raio Gerenciador de Downloads"
-APP_VERSION = "1.1"                 # só mude aqui: o GitHub Actions copia para o instalador e o version_info.txt
+APP_VERSION = "1.2"                 # só mude aqui: o GitHub Actions copia para o instalador e o version_info.txt
 APP_AUTHOR = "Willian Soares"       # aparece em Ajuda > Sobre; deixe "" para não mostrar
 # Quando o site do Raio existir, preencha os dois endereços abaixo: os botões aparecem sozinhos em Ajuda > Sobre.
 APP_SITE = ""        # página do projeto (ex.: https://...)
@@ -9754,11 +9760,12 @@ class App:
         AboutDialog(self)
 
     # ---------- atualizações ----------
-    def auto_update_check(self):
-        """No máximo uma consulta por dia; volta a olhar de tempos em tempos com o Raio aberto na bandeja."""
-        if self.settings.get("update_check", True) and time.time() - self.settings.get("update_last", 0) > 86400:
+    def auto_update_check(self, startup=True):
+        """Consulta ao abrir e, com o Raio ligado na bandeja, uma vez por dia."""
+        due = startup or time.time() - self.settings.get("update_last", 0) > 86400
+        if due and self.settings.get("update_check", True):
             self.check_updates()
-        self.root.after(3600 * 1000, self.auto_update_check)
+        self.root.after(3600 * 1000, self.auto_update_check, False)
 
     def check_updates(self, manual=False):
         def work():
@@ -9794,16 +9801,57 @@ class App:
             import webbrowser
             webbrowser.open(info["page"])
             return
-        self.ask_front(("update_dl",), "Raio", "Baixando a atualização. O instalador abre quando terminar.",
-                       [("OK", None)])
+        if getattr(self, "update_win", None) is not None:
+            center_front(self.update_win, keep_top=True)
+            return
+        win = self.update_win = tk.Toplevel(self.root)
+        win.title("Atualizando o Raio")
+        win.resizable(False, False)
+        f = ttk.Frame(win, padding=16)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, text=f"Baixando a versão {info['version']}...").pack(anchor="w")
+        bar = ttk.Progressbar(f, length=360, maximum=100)
+        bar.pack(pady=8)
+        status = ttk.Label(f, text="Conectando...")
+        status.pack(anchor="w")
+        cancel, state = threading.Event(), {"done": 0, "total": 0, "path": None, "error": None, "end": False}
 
-        def work():
+        def close():
+            cancel.set()
+            self.update_win = None
+            win.destroy()
+
+        ttk.Button(f, text="Cancelar", command=close).pack(anchor="e", pady=(10, 0))
+        win.protocol("WM_DELETE_WINDOW", close)
+        center_front(win, keep_top=True)
+
+        def work():      # a outra thread só preenche "state": quem mexe na janela é o tick()
             try:
-                TRAY_EVENTS.put(("update_ready", download_update(info)))
+                state["path"] = download_update(info, lambda d, t: state.update(done=d, total=t), cancel)
             except Exception as ex:
                 log(f"Atualização: download falhou: {ex!r}")
-                TRAY_EVENTS.put(("update_fail", f"Não foi possível baixar a atualização:\n{ex}", True))
+                state["error"] = ex
+            state["end"] = True
+
+        def tick():
+            if cancel.is_set():
+                return
+            if state["total"]:
+                pct = state["done"] * 100 // state["total"]
+                bar["value"] = pct
+                status["text"] = f"{pct}%  ({pt(fmt_size(state['done']))} de {pt(fmt_size(state['total']))})"
+            if not state["end"]:
+                win.after(200, tick)
+                return
+            close()
+            if state["path"]:
+                self.run_update(state["path"])
+            else:
+                self.ask_front(("update_fail",), "Raio",
+                               f"Não foi possível baixar a atualização:\n{state['error']}", [("OK", None)])
+
         threading.Thread(target=work, daemon=True).start()
+        tick()
 
     def run_update(self, path):
         try:
@@ -10176,8 +10224,6 @@ class App:
                 elif isinstance(ev, tuple) and ev[0] == "update_fail":
                     if ev[2]:
                         self.ask_front(("update_fail",), "Raio", ev[1], [("OK", None)])
-                elif isinstance(ev, tuple) and ev[0] == "update_ready":
-                    self.run_update(ev[1])
                 elif isinstance(ev, tuple) and ev[0] == "ytdlp_update":
                     out = (ev[2] or "").strip()[-600:] or "(sem saída)"
                     messagebox.showinfo("yt-dlp", out, parent=self.root)

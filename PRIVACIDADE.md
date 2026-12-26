@@ -45,7 +45,7 @@ a lista de downloads e as configurações no seu computador, na pasta do seu usu
 do desenvolvedor.
 
 ### Aviso de novas versões
-No máximo uma vez por dia, o aplicativo consulta o GitHub para saber se há uma versão nova. Essa consulta não envia
+Ao abrir e, se ficar ligado, uma vez por dia, o aplicativo consulta o GitHub para saber se há uma versão nova. Essa consulta não envia
 dados sobre você ou seus downloads; o GitHub recebe o seu endereço IP, como em qualquer acesso. Dá para desligar em
 Ajuda > Avisar sobre novas versões.
 
