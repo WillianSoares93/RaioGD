@@ -511,7 +511,7 @@ def unique_path(folder, name):
 # ---------- configurações (categorias, pastas recentes) ----------
 
 def load_cfg():
-    s = {"categories": copy.deepcopy(DEFAULT_CATEGORIES), "recent": [], "conns": 8, "show_complete": True,
+    s = {"categories": copy.deepcopy(DEFAULT_CATEGORIES), "recent": [], "conns": 8, "show_complete": True, "update_check": True, "update_last": 0.0, "update_skip": "",
          "max_active": MAX_ACTIVE, "speed_limit_kbps": 0, "close_to_tray": True, "monitor_clipboard": False,
          "show_cats": True, "show_donate": True, "columns": list(DEFAULT_COLS), "sort": {"col": None, "desc": False},
          "schedule": copy.deepcopy(DEFAULT_SCHEDULE),
@@ -548,6 +548,13 @@ def load_cfg():
         k = j.get("speed_limit_kbps")
         if isinstance(k, int) and 0 <= k <= 10_000_000:
             s["speed_limit_kbps"] = k
+        # aviso de atualização
+        if isinstance(j.get("update_check"), bool):
+            s["update_check"] = j["update_check"]
+        if isinstance(j.get("update_last"), (int, float)):
+            s["update_last"] = float(j["update_last"])
+        if isinstance(j.get("update_skip"), str):
+            s["update_skip"] = j["update_skip"][:20]
         for key in ("close_to_tray", "monitor_clipboard", "show_cats", "show_donate"):
             if key in j:
                 s[key] = bool(j[key])
@@ -6889,9 +6896,60 @@ def donate_box(pai, app, fundo=None):
     return box
 
 
+# ===================== atualizações =====================
+# as versões novas são publicadas como Release neste repositório, com o arquivo Raio-Setup.exe
+UPDATE_REPO = "WillianSoares93/raio-download"
+
+
+def version_tuple(text):
+    """"v1.2" -> (1, 2, 0). None se não parecer um número de versão."""
+    m = re.fullmatch(r"v?(\d+)(?:\.(\d+))?(?:\.(\d+))?", (text or "").strip())
+    return tuple(int(x or 0) for x in m.groups()) if m else None
+
+
+def newer_release(data, current):
+    """Resposta do GitHub (releases/latest) -> dados da atualização, ou None se não for mais nova."""
+    tag = str(data.get("tag_name") or "")
+    new, now = version_tuple(tag), version_tuple(current)
+    if not new or not now or new <= now:
+        return None
+    base = f"https://github.com/{UPDATE_REPO}/releases/"
+    info = {"version": tag.lstrip("v"), "notes": str(data.get("body") or "").strip()[:500],
+            "page": base + "latest", "url": "", "sha256": ""}
+    for asset in data.get("assets") or []:
+        url, digest = str(asset.get("browser_download_url") or ""), str(asset.get("digest") or "")
+        if asset.get("name") == "Raio-Setup.exe" and url.startswith(base + "download/") and digest.startswith("sha256:"):
+            info["url"], info["sha256"] = url, digest[7:].lower()
+    return info
+
+
+def fetch_update():
+    r = req(f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest", {"Accept": "application/vnd.github+json"})
+    with http_open(r, 20) as resp:
+        return newer_release(json.loads(resp.read(1 << 20).decode("utf-8")), APP_VERSION)
+
+
+def download_update(info):
+    """Baixa o instalador para uma pasta temporária e só o entrega se o SHA-256 conferir."""
+    import tempfile
+    path = os.path.join(tempfile.mkdtemp(prefix="raio-atualizacao-"), "Raio-Setup.exe")
+    digest = hashlib.sha256()
+    with http_open(req(info["url"]), 30) as resp, open(path, "wb") as f:
+        while True:
+            chunk = resp.read(1 << 16)
+            if not chunk:
+                break
+            digest.update(chunk)
+            f.write(chunk)
+    if digest.hexdigest() != info["sha256"]:
+        os.remove(path)
+        raise ValueError("o arquivo baixado não confere com o publicado")
+    return path
+
+
 # ===================== Ajuda > Sobre =====================
 APP_NAME = "Raio Gerenciador de Downloads"
-APP_VERSION = "1.0"                 # mantenha igual ao AppVersion do installer.iss e ao version_info.txt
+APP_VERSION = "1.1"                 # só mude aqui: o GitHub Actions copia para o instalador e o version_info.txt
 APP_AUTHOR = "Willian Soares"       # aparece em Ajuda > Sobre; deixe "" para não mostrar
 # Quando o site do Raio existir, preencha os dois endereços abaixo: os botões aparecem sozinhos em Ajuda > Sobre.
 APP_SITE = ""        # página do projeto (ex.: https://...)
@@ -8373,6 +8431,15 @@ class App:
         if PIX_KEY or DONATE_URL:
             item(aj, None, "Apoiar o Raio...", self.donate_dialog)
             aj.add_separator()
+        item(aj, None, "Verificar atualizações", lambda: self.check_updates(manual=True))
+        self.update_var = tk.BooleanVar(value=self.settings.get("update_check", True))
+
+        def toggle_updates():
+            self.settings["update_check"] = bool(self.update_var.get())
+            save_cfg(self.settings)
+
+        aj.add_checkbutton(label="Avisar sobre novas versões", variable=self.update_var, command=toggle_updates)
+        aj.add_separator()
         item(aj, None, "Sobre o Raio", self.about_dialog)
 
     # ---------- barra de ferramentas ----------
@@ -9686,6 +9753,66 @@ class App:
     def about_dialog(self):
         AboutDialog(self)
 
+    # ---------- atualizações ----------
+    def auto_update_check(self):
+        """No máximo uma consulta por dia; volta a olhar de tempos em tempos com o Raio aberto na bandeja."""
+        if self.settings.get("update_check", True) and time.time() - self.settings.get("update_last", 0) > 86400:
+            self.check_updates()
+        self.root.after(3600 * 1000, self.auto_update_check)
+
+    def check_updates(self, manual=False):
+        def work():
+            try:
+                TRAY_EVENTS.put(("update", fetch_update(), manual))
+            except Exception as ex:
+                log(f"Atualização: não foi possível consultar: {ex!r}")
+                TRAY_EVENTS.put(("update_fail", "Não foi possível procurar atualizações agora.", manual))
+        threading.Thread(target=work, daemon=True).start()
+
+    def offer_update(self, info, manual):
+        self.settings["update_last"] = time.time()
+        save_cfg(self.settings)
+        if not info:
+            if manual:
+                self.ask_front(("update_none",), "Raio", f"Você já tem a versão mais recente ({APP_VERSION}).",
+                               [("OK", None)])
+            return
+        if not manual and info["version"] == self.settings.get("update_skip"):
+            return
+
+        def skip():
+            self.settings["update_skip"] = info["version"]
+            save_cfg(self.settings)
+
+        notes = f"\n\n{info['notes']}" if info["notes"] else ""
+        self.ask_front(("update",), "Nova versão disponível",
+                       f"A versão {info['version']} do Raio está disponível (você tem a {APP_VERSION}).{notes}",
+                       [("Atualizar", lambda: self.start_update(info)), ("Depois", None), ("Ignorar esta versão", skip)])
+
+    def start_update(self, info):
+        if not info["url"] or not sys.platform.startswith("win"):
+            import webbrowser
+            webbrowser.open(info["page"])
+            return
+        self.ask_front(("update_dl",), "Raio", "Baixando a atualização. O instalador abre quando terminar.",
+                       [("OK", None)])
+
+        def work():
+            try:
+                TRAY_EVENTS.put(("update_ready", download_update(info)))
+            except Exception as ex:
+                log(f"Atualização: download falhou: {ex!r}")
+                TRAY_EVENTS.put(("update_fail", f"Não foi possível baixar a atualização:\n{ex}", True))
+        threading.Thread(target=work, daemon=True).start()
+
+    def run_update(self, path):
+        try:
+            os.startfile(path)          # o Windows pede a permissão de administrador
+        except OSError as ex:           # permissão recusada: o Raio continua aberto
+            log(f"Atualização: instalador não foi aberto: {ex!r}")
+            return
+        self.quit_app()                 # pausa os downloads, salva a lista e libera o Raio.exe
+
     def show_properties(self):
         sel = self.selected()
         if sel:
@@ -10044,6 +10171,13 @@ class App:
                     self.smart_moved(*ev[1:])
                 elif isinstance(ev, tuple) and ev[0] == "media_setup":
                     self.offer_components()
+                elif isinstance(ev, tuple) and ev[0] == "update":
+                    self.offer_update(ev[1], ev[2])
+                elif isinstance(ev, tuple) and ev[0] == "update_fail":
+                    if ev[2]:
+                        self.ask_front(("update_fail",), "Raio", ev[1], [("OK", None)])
+                elif isinstance(ev, tuple) and ev[0] == "update_ready":
+                    self.run_update(ev[1])
                 elif isinstance(ev, tuple) and ev[0] == "ytdlp_update":
                     out = (ev[2] or "").strip()[-600:] or "(sem saída)"
                     messagebox.showinfo("yt-dlp", out, parent=self.root)
@@ -10429,6 +10563,7 @@ if __name__ == "__main__":
     log(f"Raio iniciado (argumentos: {sys.argv[1:]}, executável: {sys.executable})")
     app = App(root)
     app.enable_drop()
+    root.after(15000, app.auto_update_check)
     if open_args:
         root.after(1200, lambda: [app.open_arg(a) for a in open_args])
     if "--tray" in sys.argv:   # iniciado com o Windows: fica escondido na bandeja

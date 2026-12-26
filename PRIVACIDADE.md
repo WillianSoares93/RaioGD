@@ -44,6 +44,11 @@ O download em si é feito pelo aplicativo Raio, que se conecta aos sites dos arq
 a lista de downloads e as configurações no seu computador, na pasta do seu usuário, e não envia esses dados a servidores
 do desenvolvedor.
 
+### Aviso de novas versões
+No máximo uma vez por dia, o aplicativo consulta o GitHub para saber se há uma versão nova. Essa consulta não envia
+dados sobre você ou seus downloads; o GitHub recebe o seu endereço IP, como em qualquer acesso. Dá para desligar em
+Ajuda > Avisar sobre novas versões.
+
 ### Classificação dos downloads e IA opcional
 O aplicativo organiza os downloads em categorias (por exemplo, Jogos, Programas, Cursos). Essa classificação por regras
 acontece **inteiramente no seu computador**: o Raio olha o nome do arquivo, o site de origem e, em compactados (ZIP, RAR,
