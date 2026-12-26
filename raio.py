@@ -8931,6 +8931,8 @@ class App:
         try:
             from tkinterdnd2 import TkinterDnD, DND_FILES
             (getattr(TkinterDnD, "require", None) or TkinterDnD._require)(self.root)
+            # a janela principal (tk.Tk) não ganha os métodos de arrastar sozinha: recebe aqui, como faz o TkinterDnD.Tk
+            self.root.__class__ = type("TkArrastar", (type(self.root), TkinterDnD.DnDWrapper), {})
             self.root.drop_target_register(DND_FILES)
             self.root.dnd_bind("<<Drop>>", self.on_drop)
         except Exception as ex:
