@@ -9854,6 +9854,8 @@ class App:
         tick()
 
     def run_update(self, path):
+        # o instalador e o Raio novo não podem herdar a pasta temporária deste Raio (PyInstaller)
+        os.environ["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
         try:
             os.startfile(path)          # o Windows pede a permissão de administrador
         except OSError as ex:           # permissão recusada: o Raio continua aberto

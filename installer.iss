@@ -81,12 +81,12 @@ brazilianportuguese.FinishedLabelNoIcons=O [name] foi instalado.%n%nPara termina
 ; Chrome e Edge não deixam instaladores colocarem extensões sozinhos: este passo a passo leva o usuário até a pasta certa.
 ; Também como o usuário original (abrir o navegador como administrador não é desejável).
 #ifndef HasStore
-Filename: "{app}\Raio.exe"; Parameters: "--install-extension"; Description: "Instalar a extensão no navegador (abre um passo a passo)"; Flags: runasoriginaluser nowait postinstall skipifsilent
+Filename: "{cmd}"; Parameters: "/c set PYINSTALLER_RESET_ENVIRONMENT=1&&start """" ""{app}\Raio.exe"" --install-extension"; Description: "Instalar a extensão no navegador (abre um passo a passo)"; Flags: runhidden runasoriginaluser nowait postinstall skipifsilent
 #else
 ; com os IDs, o navegador já instala sozinho; o passo a passo fica como alternativa (outros navegadores, ou se o usuário ignorou o aviso)
-Filename: "{app}\Raio.exe"; Parameters: "--install-extension"; Description: "Ver o passo a passo da extensão (outros navegadores)"; Flags: runasoriginaluser nowait postinstall skipifsilent unchecked
+Filename: "{cmd}"; Parameters: "/c set PYINSTALLER_RESET_ENVIRONMENT=1&&start """" ""{app}\Raio.exe"" --install-extension"; Description: "Ver o passo a passo da extensão (outros navegadores)"; Flags: runhidden runasoriginaluser nowait postinstall skipifsilent unchecked
 #endif
-Filename: "{app}\Raio.exe"; Description: "Abrir o Raio"; Flags: runasoriginaluser nowait postinstall skipifsilent
+Filename: "{cmd}"; Parameters: "/c set PYINSTALLER_RESET_ENVIRONMENT=1&&start """" ""{app}\Raio.exe"""; Description: "Abrir o Raio"; Flags: runhidden runasoriginaluser nowait postinstall skipifsilent
 
 [Code]
 // ===== Componentes de vídeo: baixados com o andamento na própria tela de instalação =====
@@ -104,6 +104,16 @@ type
     ptX: LongInt;
     ptY: LongInt;
   end;
+
+// Quando a atualização é iniciada pelo próprio Raio, o instalador herda dele as variáveis que apontam para a pasta
+// temporária antiga, e o Raio.exe novo falha com "Failed to load Python DLL". Por isso todo Raio.exe aberto aqui
+// recebe PYINSTALLER_RESET_ENVIRONMENT=1 (também vale para quem atualiza a partir da versão 1.1).
+function RunRaioAsUser(Args: String; Wait: TExecWait; var ResultCode: Integer): Boolean;
+begin
+  Result := ExecAsOriginalUser(ExpandConstant('{cmd}'),
+    '/c set PYINSTALLER_RESET_ENVIRONMENT=1&&"' + ExpandConstant('{app}\Raio.exe') + '" ' + Args,
+    '', SW_HIDE, Wait, ResultCode);
+end;
 
 var
   CompFile, CompDir, CompLastText: String;
@@ -208,8 +218,8 @@ begin
   DeleteFile(CompFile + '.done');
   SaveStringToFile(CompFile + '.alive', '1', False);
   WizardForm.StatusLabel.Caption := 'Baixando os componentes...';
-  if not ExecAsOriginalUser(ExpandConstant('{app}\Raio.exe'),
-      '--install-components --components=video,torrent "--progress-file=' + CompFile + '"', '', SW_SHOWNORMAL, ewNoWait, ResultCode) then
+  if not RunRaioAsUser('--install-components --components=video,torrent "--progress-file=' + CompFile + '"',
+      ewNoWait, ResultCode) then
   begin
     MsgBox('Não foi possível iniciar o download dos componentes.' + #13#10 + #13#10 +
       'Depois da instalação, abra o Raio e use as Opções (abas Vídeo e Torrent).', mbInformation, MB_OK);
@@ -266,8 +276,7 @@ procedure RegisterTorrent;
 var
   ResultCode, Ignored: Integer;
 begin
-  if not ExecAsOriginalUser(ExpandConstant('{app}\Raio.exe'), '--register-torrent', '', SW_HIDE,
-      ewWaitUntilTerminated, ResultCode) then
+  if not RunRaioAsUser('--register-torrent', ewWaitUntilTerminated, ResultCode) then
     Exit;
   // 2 = outro programa já foi escolhido no Windows, e só o usuário pode trocar
   if (ResultCode = 2) and (not WizardSilent) then
