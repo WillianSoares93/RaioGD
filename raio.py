@@ -8926,6 +8926,26 @@ class App:
         if path:
             self.open_torrent_file(path)
 
+    def enable_drop(self):
+        """Arrastar arquivos .torrent para a janela do Raio. Sem o tkinterdnd2 o resto funciona normalmente."""
+        try:
+            from tkinterdnd2 import TkinterDnD, DND_FILES
+            (getattr(TkinterDnD, "require", None) or TkinterDnD._require)(self.root)
+            self.root.drop_target_register(DND_FILES)
+            self.root.dnd_bind("<<Drop>>", self.on_drop)
+        except Exception as ex:
+            log(f"Arrastar e soltar indisponível: {ex!r}")
+
+    def on_drop(self, event):
+        paths = self.root.tk.splitlist(event.data)       # entende caminhos com espaços (vêm entre chaves)
+        torrents = [p for p in paths if is_torrent_name(p) and os.path.isfile(p)]
+        # abre depois de responder ao Windows: senão o Explorer fica preso esperando a janela
+        for p in torrents:
+            self.root.after(50, self.open_torrent_file, p)
+        if not torrents:
+            self.ask_front(("drop",), "Raio", "Só é possível arrastar arquivos .torrent para o Raio.", [("OK", None)])
+        return getattr(event, "action", "copy")
+
     def open_arg(self, a):
         """Argumento de linha de comando / segunda instância: link magnet ou caminho de um .torrent."""
         a = (a or "").strip().strip('"')
@@ -10406,6 +10426,7 @@ if __name__ == "__main__":
     root.report_callback_exception = _tk_error
     log(f"Raio iniciado (argumentos: {sys.argv[1:]}, executável: {sys.executable})")
     app = App(root)
+    app.enable_drop()
     if open_args:
         root.after(1200, lambda: [app.open_arg(a) for a in open_args])
     if "--tray" in sys.argv:   # iniciado com o Windows: fica escondido na bandeja

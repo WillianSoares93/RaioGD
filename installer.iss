@@ -86,7 +86,7 @@ Filename: "{app}\Raio.exe"; Parameters: "--install-extension"; Description: "Ins
 ; com os IDs, o navegador já instala sozinho; o passo a passo fica como alternativa (outros navegadores, ou se o usuário ignorou o aviso)
 Filename: "{app}\Raio.exe"; Parameters: "--install-extension"; Description: "Ver o passo a passo da extensão (outros navegadores)"; Flags: runasoriginaluser nowait postinstall skipifsilent unchecked
 #endif
-Filename: "{app}\Raio.exe"; Description: "Abrir o Raio"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\Raio.exe"; Description: "Abrir o Raio"; Flags: runasoriginaluser nowait postinstall skipifsilent
 
 [Code]
 // ===== Componentes de vídeo: baixados com o andamento na própria tela de instalação =====
