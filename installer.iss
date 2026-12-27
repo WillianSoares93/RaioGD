@@ -109,12 +109,17 @@ begin
 end;
 
 // ===== Aviso ao instalar uma versão mais antiga por cima de uma mais nova =====
+var
+  FreshInstall: Boolean;    // o Raio não estava instalado quando o instalador abriu
+
 function InitializeSetup: Boolean;
 var
   Installed: String;
   OldV, NewV: Int64;
 begin
   Result := True;
+  FreshInstall := not RegKeyExists(HKA,
+    'Software\Microsoft\Windows\CurrentVersion\Uninstall\Raio Gerenciador de Downloads_is1');
   // sem AppId no [Setup], a chave de desinstalação usa o AppName
   if not RegQueryStringValue(HKA, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\Raio Gerenciador de Downloads_is1',
       'DisplayVersion', Installed) then
@@ -334,22 +339,35 @@ end;
 const
   FirefoxPolicyKey = 'SOFTWARE\Policies\Mozilla\Firefox\Extensions\Install';
 
+// O Firefox só reinstala quando o endereço da lista muda. Numa instalação do zero gravamos um endereço novo (quem
+// desinstalou o Raio e instalou de novo recebe a extensão); numa atualização o endereço fica igual, e quem removeu a
+// extensão de propósito não a recebe de volta.
 procedure AddFirefoxExtension;
 var
-  I: Integer;
+  I, Slot: Integer;
   Value: String;
 begin
-  // já gravada por uma instalação anterior?
+  Slot := 0;
   for I := 1 to 50 do
-    if RegQueryStringValue(HKLM, FirefoxPolicyKey, IntToStr(I), Value) and (Value = '{#FirefoxXpiUrl}') then
-      Exit;
-  for I := 1 to 50 do
-    if not RegValueExists(HKLM, FirefoxPolicyKey, IntToStr(I)) then
+    if RegQueryStringValue(HKLM, FirefoxPolicyKey, IntToStr(I), Value) and (Pos('{#FirefoxXpiUrl}', Value) = 1) then
     begin
-      if not RegWriteStringValue(HKLM, FirefoxPolicyKey, IntToStr(I), '{#FirefoxXpiUrl}') then
-        Log('Firefox: não foi possível gravar a política da extensão');
-      Exit;
+      if not FreshInstall then
+        Exit;
+      Slot := I;
+      Break;
     end;
+  if Slot = 0 then
+    for I := 1 to 50 do
+      if not RegValueExists(HKLM, FirefoxPolicyKey, IntToStr(I)) then
+      begin
+        Slot := I;
+        Break;
+      end;
+  if Slot = 0 then
+    Exit;
+  if not RegWriteStringValue(HKLM, FirefoxPolicyKey, IntToStr(Slot),
+      '{#FirefoxXpiUrl}?i=' + GetDateTimeString('yyyymmddhhnnss', #0, #0)) then
+    Log('Firefox: não foi possível gravar a política da extensão');
 end;
 
 procedure RemoveFirefoxPolicy;
@@ -358,7 +376,7 @@ var
   Value: String;
 begin
   for I := 1 to 50 do
-    if RegQueryStringValue(HKLM, FirefoxPolicyKey, IntToStr(I), Value) and (Value = '{#FirefoxXpiUrl}') then
+    if RegQueryStringValue(HKLM, FirefoxPolicyKey, IntToStr(I), Value) and (Pos('{#FirefoxXpiUrl}', Value) = 1) then
       RegDeleteValue(HKLM, FirefoxPolicyKey, IntToStr(I));
   // apaga as chaves só se ficaram vazias (sem elas o Firefox deixa de mostrar o aviso de organização)
   RegDeleteKeyIfEmpty(HKLM, FirefoxPolicyKey);
