@@ -109,17 +109,12 @@ begin
 end;
 
 // ===== Aviso ao instalar uma versão mais antiga por cima de uma mais nova =====
-var
-  FreshInstall: Boolean;    // o Raio não estava instalado quando o instalador abriu
-
 function InitializeSetup: Boolean;
 var
   Installed: String;
   OldV, NewV: Int64;
 begin
   Result := True;
-  FreshInstall := not RegKeyExists(HKA,
-    'Software\Microsoft\Windows\CurrentVersion\Uninstall\Raio Gerenciador de Downloads_is1');
   // sem AppId no [Setup], a chave de desinstalação usa o AppName
   if not RegQueryStringValue(HKA, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\Raio Gerenciador de Downloads_is1',
       'DisplayVersion', Installed) then
@@ -183,7 +178,7 @@ begin
     '- baixa da internet o yt-dlp, o Deno e o ffmpeg, para vídeos (cerca de 250 MB);' + #13#10 +
     '- baixa o aria2, para torrents e links magnet (cerca de 6 MB);' + #13#10 +
     '- libera o aria2 no firewall em redes privadas e bloqueia conexões de entrada em redes públicas;' + #13#10 +
-    '- se você usa o Firefox, adiciona a extensão do Raio nele (o Firefox passa a informar que é gerenciado por uma organização).' + #13#10 + #13#10 +
+    '- se você usa o Firefox, adiciona a extensão do Raio nele, que pode ser desativada, mas não removida enquanto o Raio estiver instalado (o Firefox passa a informar que é gerenciado por uma organização).' + #13#10 + #13#10 +
     'São programas gratuitos de terceiros, cada um com a própria licença. Se você rejeitar, o Raio não será instalado.');
   // o botão Rejeitar ocupa o lugar do Cancelar, só nesta tela
   RejectButton := TNewButton.Create(WizardForm);
@@ -334,54 +329,56 @@ begin
   end;
 end;
 
-// ===== Extensão no Firefox por política: instala sozinha; o usuário pode desativar ou remover =====
-// Usa Extensions\Install (lista numerada) para não sobrescrever regras que já existam no computador.
+// ===== Extensão no Firefox por política =====
+// ExtensionSettings "normal_installed": o Firefox instala a extensão sempre que ela não estiver presente. Enquanto a
+// regra existir, o usuário pode desativar, mas não remover. A desinstalação do Raio apaga a regra.
 const
-  FirefoxPolicyKey = 'SOFTWARE\Policies\Mozilla\Firefox\Extensions\Install';
+  FirefoxKey = 'SOFTWARE\Policies\Mozilla\Firefox';
+  FirefoxListKey = 'SOFTWARE\Policies\Mozilla\Firefox\Extensions\Install';
 
-// O Firefox só reinstala quando o endereço da lista muda. Numa instalação do zero gravamos um endereço novo (quem
-// desinstalou o Raio e instalou de novo recebe a extensão); numa atualização o endereço fica igual, e quem removeu a
-// extensão de propósito não a recebe de volta.
-procedure AddFirefoxExtension;
-var
-  I, Slot: Integer;
-  Value: String;
+function FirefoxSettings: String;
 begin
-  Slot := 0;
-  for I := 1 to 50 do
-    if RegQueryStringValue(HKLM, FirefoxPolicyKey, IntToStr(I), Value) and (Pos('{#FirefoxXpiUrl}', Value) = 1) then
-    begin
-      if not FreshInstall then
-        Exit;
-      Slot := I;
-      Break;
-    end;
-  if Slot = 0 then
-    for I := 1 to 50 do
-      if not RegValueExists(HKLM, FirefoxPolicyKey, IntToStr(I)) then
-      begin
-        Slot := I;
-        Break;
-      end;
-  if Slot = 0 then
-    Exit;
-  if not RegWriteStringValue(HKLM, FirefoxPolicyKey, IntToStr(Slot),
-      '{#FirefoxXpiUrl}?i=' + GetDateTimeString('yyyymmddhhnnss', #0, #0)) then
-    Log('Firefox: não foi possível gravar a política da extensão');
+  Result := '{"extensao@raio-gerenciador":{"installation_mode":"normal_installed","install_url":"{#FirefoxXpiUrl}"}}';
 end;
 
-procedure RemoveFirefoxPolicy;
+// apaga a entrada da regra antiga (lista Extensions\Install), usada em versões anteriores deste instalador
+procedure RemoveFirefoxListEntry;
 var
   I: Integer;
   Value: String;
 begin
   for I := 1 to 50 do
-    if RegQueryStringValue(HKLM, FirefoxPolicyKey, IntToStr(I), Value) and (Pos('{#FirefoxXpiUrl}', Value) = 1) then
-      RegDeleteValue(HKLM, FirefoxPolicyKey, IntToStr(I));
+    if RegQueryStringValue(HKLM, FirefoxListKey, IntToStr(I), Value) and (Pos('{#FirefoxXpiUrl}', Value) = 1) then
+      RegDeleteValue(HKLM, FirefoxListKey, IntToStr(I));
+  RegDeleteKeyIfEmpty(HKLM, FirefoxListKey);
+  RegDeleteKeyIfEmpty(HKLM, FirefoxKey + '\Extensions');
+end;
+
+procedure AddFirefoxExtension;
+var
+  Current: String;
+begin
+  // não sobrescreve regras de outra origem (computador de empresa, por exemplo)
+  if RegValueExists(HKLM, FirefoxKey, 'ExtensionSettings') then
+    if not RegQueryMultiStringValue(HKLM, FirefoxKey, 'ExtensionSettings', Current) or (Pos(FirefoxSettings, Current) <> 1) then
+    begin
+      Log('Firefox: já existe uma regra ExtensionSettings; a extensão não foi adicionada');
+      Exit;
+    end;
+  RemoveFirefoxListEntry;
+  if not RegWriteMultiStringValue(HKLM, FirefoxKey, 'ExtensionSettings', FirefoxSettings) then
+    Log('Firefox: não foi possível gravar a política da extensão');
+end;
+
+procedure RemoveFirefoxPolicy;
+var
+  Current: String;
+begin
+  if RegQueryMultiStringValue(HKLM, FirefoxKey, 'ExtensionSettings', Current) and (Pos(FirefoxSettings, Current) = 1) then
+    RegDeleteValue(HKLM, FirefoxKey, 'ExtensionSettings');
+  RemoveFirefoxListEntry;
   // apaga as chaves só se ficaram vazias (sem elas o Firefox deixa de mostrar o aviso de organização)
-  RegDeleteKeyIfEmpty(HKLM, FirefoxPolicyKey);
-  RegDeleteKeyIfEmpty(HKLM, 'SOFTWARE\Policies\Mozilla\Firefox\Extensions');
-  RegDeleteKeyIfEmpty(HKLM, 'SOFTWARE\Policies\Mozilla\Firefox');
+  RegDeleteKeyIfEmpty(HKLM, FirefoxKey);
   RegDeleteKeyIfEmpty(HKLM, 'SOFTWARE\Policies\Mozilla');
 end;
 
