@@ -11,7 +11,7 @@
 #define EdgeExtId ""
 #define ChromeUpdateUrl "https://clients2.google.com/service/update2/crx"
 #define EdgeUpdateUrl "https://edge.microsoft.com/extensionwebstorebase/v1/crx"
-#define FirefoxAddonUrl "https://addons.mozilla.org/pt-BR/firefox/addon/raiogd/"
+#define FirefoxXpiUrl "https://addons.mozilla.org/firefox/downloads/latest/extensao@raio-gerenciador/latest.xpi"
 #if ChromeExtId != "" || EdgeExtId != ""
   #define HasStore
 #endif
@@ -73,8 +73,8 @@ Root: HKLM64; Subkey: "Software\Microsoft\Edge\Extensions\{#ChromeExtId}"; Value
 #endif
 
 [Messages]
-brazilianportuguese.FinishedLabel=O [name] foi instalado.%n%nPara terminar a integração com o navegador: abra o Chrome ou o Edge e, quando aparecer o aviso "Extensão adicionada", clique em "Ativar extensão". Se o navegador já estava aberto, feche-o e abra de novo.%n%nNo Firefox, clique em "Adicionar ao Firefox" na página que vai abrir.
-brazilianportuguese.FinishedLabelNoIcons=O [name] foi instalado.%n%nPara terminar a integração com o navegador: abra o Chrome ou o Edge e, quando aparecer o aviso "Extensão adicionada", clique em "Ativar extensão". Se o navegador já estava aberto, feche-o e abra de novo.%n%nNo Firefox, clique em "Adicionar ao Firefox" na página que vai abrir.
+brazilianportuguese.FinishedLabel=O [name] foi instalado.%n%nPara terminar a integração com o navegador: abra o Chrome ou o Edge e, quando aparecer o aviso "Extensão adicionada", clique em "Ativar extensão". Se o navegador já estava aberto, feche-o e abra de novo.%n%nNo Firefox, a extensão é adicionada na próxima abertura do navegador.
+brazilianportuguese.FinishedLabelNoIcons=O [name] foi instalado.%n%nPara terminar a integração com o navegador: abra o Chrome ou o Edge e, quando aparecer o aviso "Extensão adicionada", clique em "Ativar extensão". Se o navegador já estava aberto, feche-o e abra de novo.%n%nNo Firefox, a extensão é adicionada na próxima abertura do navegador.
 #endif
 
 [Run]
@@ -87,11 +87,10 @@ Filename: "{cmd}"; Parameters: "/c set PYINSTALLER_RESET_ENVIRONMENT=1&&start ""
 ; com os IDs, o navegador já instala sozinho; o passo a passo fica como alternativa (outros navegadores, ou se o usuário ignorou o aviso)
 Filename: "{cmd}"; Parameters: "/c set PYINSTALLER_RESET_ENVIRONMENT=1&&start """" ""{app}\Raio.exe"" --install-extension"; Description: "Ver o passo a passo da extensão (outros navegadores)"; Flags: runhidden runasoriginaluser nowait postinstall skipifsilent unchecked
 #endif
-Filename: "{code:FirefoxPath}"; Parameters: "{#FirefoxAddonUrl}"; Description: "Adicionar a extensão ao Firefox (abre a página no navegador)"; Flags: runasoriginaluser nowait postinstall skipifsilent; Check: HasFirefox
 Filename: "{cmd}"; Parameters: "/c set PYINSTALLER_RESET_ENVIRONMENT=1&&start """" ""{app}\Raio.exe"""; Description: "Abrir o Raio"; Flags: runhidden runasoriginaluser nowait postinstall skipifsilent
 
 [Code]
-// ===== Firefox: não aceita extensão sugerida por instalador; abrimos a página dela para o usuário adicionar =====
+// ===== Localiza o Firefox instalado =====
 function FirefoxPath(Param: String): String;
 var
   Key: String;
@@ -178,7 +177,8 @@ begin
     'Ao aceitar, o instalador:' + #13#10 + #13#10 +
     '- baixa da internet o yt-dlp, o Deno e o ffmpeg, para vídeos (cerca de 250 MB);' + #13#10 +
     '- baixa o aria2, para torrents e links magnet (cerca de 6 MB);' + #13#10 +
-    '- libera o aria2 no firewall em redes privadas e bloqueia conexões de entrada em redes públicas.' + #13#10 + #13#10 +
+    '- libera o aria2 no firewall em redes privadas e bloqueia conexões de entrada em redes públicas;' + #13#10 +
+    '- se você usa o Firefox, adiciona a extensão do Raio nele (o Firefox passa a informar que é gerenciado por uma organização).' + #13#10 + #13#10 +
     'São programas gratuitos de terceiros, cada um com a própria licença. Se você rejeitar, o Raio não será instalado.');
   // o botão Rejeitar ocupa o lugar do Cancelar, só nesta tela
   RejectButton := TNewButton.Create(WizardForm);
@@ -329,11 +329,51 @@ begin
   end;
 end;
 
+// ===== Extensão no Firefox por política: instala sozinha; o usuário pode desativar ou remover =====
+// Usa Extensions\Install (lista numerada) para não sobrescrever regras que já existam no computador.
+const
+  FirefoxPolicyKey = 'SOFTWARE\Policies\Mozilla\Firefox\Extensions\Install';
+
+procedure AddFirefoxExtension;
+var
+  I: Integer;
+  Value: String;
+begin
+  // já gravada por uma instalação anterior?
+  for I := 1 to 50 do
+    if RegQueryStringValue(HKLM, FirefoxPolicyKey, IntToStr(I), Value) and (Value = '{#FirefoxXpiUrl}') then
+      Exit;
+  for I := 1 to 50 do
+    if not RegValueExists(HKLM, FirefoxPolicyKey, IntToStr(I)) then
+    begin
+      if not RegWriteStringValue(HKLM, FirefoxPolicyKey, IntToStr(I), '{#FirefoxXpiUrl}') then
+        Log('Firefox: não foi possível gravar a política da extensão');
+      Exit;
+    end;
+end;
+
+procedure RemoveFirefoxPolicy;
+var
+  I: Integer;
+  Value: String;
+begin
+  for I := 1 to 50 do
+    if RegQueryStringValue(HKLM, FirefoxPolicyKey, IntToStr(I), Value) and (Value = '{#FirefoxXpiUrl}') then
+      RegDeleteValue(HKLM, FirefoxPolicyKey, IntToStr(I));
+  // apaga as chaves só se ficaram vazias (sem elas o Firefox deixa de mostrar o aviso de organização)
+  RegDeleteKeyIfEmpty(HKLM, FirefoxPolicyKey);
+  RegDeleteKeyIfEmpty(HKLM, 'SOFTWARE\Policies\Mozilla\Firefox\Extensions');
+  RegDeleteKeyIfEmpty(HKLM, 'SOFTWARE\Policies\Mozilla\Firefox');
+  RegDeleteKeyIfEmpty(HKLM, 'SOFTWARE\Policies\Mozilla');
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
   begin
     AllowAria2InFirewall;
+    if HasFirefox then
+      AddFirefoxExtension;
     if WizardIsTaskSelected('torrentassoc') then
       RegisterTorrent;
     if not WizardSilent then
@@ -355,6 +395,7 @@ begin
     Sleep(800);
     Exec(ExpandConstant('{app}\Raio.exe'), '--unregister-torrent', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Netsh('delete rule name="Raio (aria2)"');
+    RemoveFirefoxPolicy;
     DelTree(ExpandConstant('{%USERPROFILE}') + '\.raio\bin', True, True, True);
     DelTree(ExpandConstant('{%USERPROFILE}') + '\.pydm\bin', True, True, True);   // nome antigo da pasta
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Raio');
