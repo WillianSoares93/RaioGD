@@ -139,6 +139,7 @@ DEFAULT_VIDEO = {"enabled": True, "audio_formats": ["mp3-320", "mp3-192", "mp3-1
 CHROME_EXT_ID = "pgepiikcbnmhiaakbokajoolfpbiceae"    # Chrome Web Store
 EDGE_EXT_ID = ""      # Microsoft Edge Add-ons (se vazio, o Edge usa a página da Chrome Web Store)
 CHROME_STORE_URL = "https://chromewebstore.google.com/detail/{}"
+FIREFOX_ADDON_URL = "https://addons.mozilla.org/pt-BR/firefox/addon/raiogd/"
 EDGE_STORE_URL = "https://microsoftedge.microsoft.com/addons/detail/{}"
 SETTINGS_REF = {"s": None}   # a Bridge (outra thread) lê as configurações por aqui
 
@@ -548,6 +549,9 @@ def load_cfg():
         k = j.get("speed_limit_kbps")
         if isinstance(k, int) and 0 <= k <= 10_000_000:
             s["speed_limit_kbps"] = k
+        for key in ("ext_ignore", "ext_warned"):
+            if isinstance(j.get(key), list):
+                s[key] = [b for b in j[key] if b in ("chrome", "edge", "firefox")]
         # aviso de atualização
         if isinstance(j.get("update_check"), bool):
             s["update_check"] = j["update_check"]
@@ -4247,6 +4251,91 @@ def looks_like_download(text, s):
     return ext not in WEB_EXTS and 2 <= len(ext) <= 5
 
 
+# ===================== extensão ativa em cada navegador =====================
+# toda extensão do Raio pede /config à ponte uma vez por minuto: o User-Agent diz de qual navegador veio
+BROWSERS = {"chrome": ("Chrome", "chrome.exe"), "edge": ("Edge", "msedge.exe"), "firefox": ("Firefox", "firefox.exe")}
+EXT_SEEN = {}          # navegador -> quando a extensão falou com o Raio pela última vez
+
+
+def browser_from_ua(ua):
+    if "Edg/" in ua:
+        return "edge"
+    if "Firefox/" in ua:
+        return "firefox"
+    if "Chrome/" in ua and "OPR/" not in ua:
+        return "chrome"
+    return None
+
+
+class ExtensionWatch:
+    """Aponta o navegador que está em uso (com janela aberta) há alguns minutos sem a extensão dar sinal."""
+    LIMIT, FRESH = 180, 150          # segundos
+
+    def __init__(self):
+        self.waiting, self.last = {}, None
+
+    def tick(self, open_browsers, seen, now):
+        step = min(now - self.last, 60) if self.last is not None else 0     # o PC em suspensão não conta
+        self.last = now
+        for b in BROWSERS:
+            if now - seen.get(b, float("-inf")) < self.FRESH:
+                self.waiting[b] = 0
+            elif b in open_browsers:
+                self.waiting[b] = self.waiting.get(b, 0) + step
+        return [b for b in BROWSERS if self.waiting.get(b, 0) >= self.LIMIT]
+
+
+def open_browser_windows():
+    """Navegadores com janela na tela (o Edge deixa processos escondidos rodando: esses não contam)."""
+    if not sys.platform.startswith("win"):
+        return set()
+    import ctypes
+    from ctypes import wintypes
+    user, kernel = ctypes.WinDLL("user32"), ctypes.WinDLL("kernel32")
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+                                                  ctypes.POINTER(wintypes.DWORD)]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    user.IsWindowVisible.argtypes = user.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    user.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    found = set()
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def visit(hwnd, _):
+        if user.IsWindowVisible(hwnd) and user.GetWindowTextLengthW(hwnd):
+            pid = wintypes.DWORD()
+            user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            handle = kernel.OpenProcess(0x1000, False, pid.value)
+            if handle:
+                size = wintypes.DWORD(520)
+                name = ctypes.create_unicode_buffer(size.value)
+                if kernel.QueryFullProcessImageNameW(handle, 0, name, ctypes.byref(size)):
+                    exe = os.path.basename(name.value).lower()
+                    found.update(b for b, (_t, e) in BROWSERS.items() if e == exe)
+                kernel.CloseHandle(handle)
+        return True
+
+    user.EnumWindows(visit, 0)
+    return found
+
+
+def open_in_browser(browser, url):
+    try:
+        import winreg
+        key = rf"Software\Microsoft\Windows\CurrentVersion\App Paths\{BROWSERS[browser][1]}"
+        for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            try:
+                with winreg.OpenKey(root, key) as k:
+                    subprocess.Popen([winreg.QueryValueEx(k, "")[0].strip('"'), url])
+                    return
+            except OSError:
+                continue
+    except ImportError:
+        pass
+    import webbrowser
+    webbrowser.open(url)
+
+
 class Bridge(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -4277,6 +4366,9 @@ class Bridge(BaseHTTPRequestHandler):
             return self._send(403)
         s = SETTINGS_REF["s"] or {}
         if self.path.split("?")[0] == "/config":   # a extensão monta o menu de contexto com isto
+            browser = browser_from_ua(self.headers.get("User-Agent", ""))
+            if browser:
+                EXT_SEEN[browser] = time.time()
             return self._send(200, {"app": "Raio", "version": 1,
                                     "title": s.get("menu_title") or DEFAULT_MENU_TITLE,
                                     "menu": s.get("menu") or DEFAULT_MENU,
@@ -6988,7 +7080,7 @@ def forget_firefox_install(appdata):
 
 # ===================== Ajuda > Sobre =====================
 APP_NAME = "Raio Gerenciador de Downloads"
-APP_VERSION = "1.3"                 # só mude aqui: o GitHub Actions copia para o instalador e o version_info.txt
+APP_VERSION = "1.4"                 # só mude aqui: o GitHub Actions copia para o instalador e o version_info.txt
 APP_AUTHOR = "Willian Soares"       # aparece em Ajuda > Sobre; deixe "" para não mostrar
 # Quando o site do Raio existir, preencha os dois endereços abaixo: os botões aparecem sozinhos em Ajuda > Sobre.
 APP_SITE = ""        # página do projeto (ex.: https://...)
@@ -8375,6 +8467,57 @@ class App:
         self.tick()
         self.watch_clipboard()
         self.poll_tray()
+        self.ext_watch, self.ext_banner, self.ext_shown = ExtensionWatch(), None, None
+        self.check_extensions()
+
+    # ---------- lembrete da extensão ----------
+    def check_extensions(self):
+        try:
+            missing = self.ext_watch.tick(open_browser_windows(), EXT_SEEN, time.time())
+            self.show_extension_banner([b for b in missing if b not in self.settings.get("ext_ignore", [])])
+        except Exception as ex:
+            log(f"Extensão: não foi possível verificar: {ex!r}")
+        self.root.after(30000, self.check_extensions)
+
+    def show_extension_banner(self, missing):
+        browser = missing[0] if missing else None
+        if browser == self.ext_shown:
+            return
+        if self.ext_banner is not None:
+            self.ext_banner.destroy()
+            self.ext_banner = None
+        self.ext_shown = browser
+        if not browser:
+            return
+        name = BROWSERS[browser][0]
+        text = f"A extensão do Raio não está ativa no {name}."
+
+        def activate():
+            url = (FIREFOX_ADDON_URL if browser == "firefox" else CHROME_STORE_URL.format(CHROME_EXT_ID))
+            open_in_browser(browser, url)
+            how = ("Na página que abriu, clique em “Adicionar ao Firefox”. Se já estiver instalada, ative-a em "
+                   "“Extensões e temas”." if browser == "firefox" else
+                   f"No {name}, abra o menu Extensões (Gerenciar extensões) e ligue o Raio. Se ele não estiver na "
+                   "lista, adicione pela página que abriu.")
+            self.ask_front(("ext_how", browser), "Como ativar", how, [("OK", None)])
+
+        def ignore():
+            self.settings.setdefault("ext_ignore", []).append(browser)
+            save_cfg(self.settings)
+            self.show_extension_banner([])
+
+        bar = self.ext_banner = tk.Frame(self.root, background="#fff3cd", padx=10, pady=6)
+        bar.pack(side="top", fill="x", before=self.pw)
+        tk.Label(bar, text=text, background="#fff3cd", foreground="#4d3800").pack(side="left")
+        ttk.Button(bar, text=f"Não usar no {name}", command=ignore).pack(side="right")
+        ttk.Button(bar, text="Ativar", command=activate).pack(side="right", padx=6)
+        # com o Raio só na bandeja a faixa não é vista: uma janelinha, uma única vez por navegador
+        warned = self.settings.setdefault("ext_warned", [])
+        if browser not in warned and self.root.state() != "normal":
+            warned.append(browser)
+            save_cfg(self.settings)
+            self.ask_front(("ext", browser), "Raio", text + "\n\nSem ela, os downloads não vêm para o Raio.",
+                           [("Ativar", activate), ("Depois", None), (f"Não usar no {name}", ignore)])
 
     # ---------- menus ----------
     def build_menu(self):
