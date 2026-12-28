@@ -109,17 +109,12 @@ begin
 end;
 
 // ===== Aviso ao instalar uma versão mais antiga por cima de uma mais nova =====
-var
-  FreshInstall: Boolean;    // o Raio não estava instalado quando o instalador abriu
-
 function InitializeSetup: Boolean;
 var
   Installed: String;
   OldV, NewV: Int64;
 begin
   Result := True;
-  FreshInstall := not RegKeyExists(HKA,
-    'Software\Microsoft\Windows\CurrentVersion\Uninstall\Raio Gerenciador de Downloads_is1');
   // sem AppId no [Setup], a chave de desinstalação usa o AppName
   if not RegQueryStringValue(HKA, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\Raio Gerenciador de Downloads_is1',
       'DisplayVersion', Installed) then
@@ -335,8 +330,8 @@ begin
 end;
 
 // ===== Extensão no Firefox por política =====
-// Extensions\Install instala a extensão e o usuário pode removê-la. O Firefox anota que a regra já rodou; numa
-// instalação nova o próprio Raio apaga essa anotação (com o Firefox fechado), para a extensão voltar.
+// Extensions\Install instala a extensão e o usuário pode removê-la. O Firefox anota que a regra já rodou; ao rodar o
+// instalador, o próprio Raio apaga essa anotação (com o Firefox fechado), para a extensão voltar.
 const
   FirefoxKey = 'SOFTWARE\Policies\Mozilla\Firefox';
   FirefoxListKey = 'SOFTWARE\Policies\Mozilla\Firefox\Extensions\Install';
@@ -372,7 +367,8 @@ var
   Value: String;
 begin
   RemoveFirefoxLock;
-  if FreshInstall then
+  // instalador executado pela pessoa: a extensão volta. Atualização pelo próprio Raio: respeita quem a removeu.
+  if ExpandConstant('{param:ATUALIZACAO|0}') <> '1' then
     ForgetFirefoxInstall;
   for I := 1 to 50 do
     if RegQueryStringValue(HKLM, FirefoxListKey, IntToStr(I), Value) and (Pos('{#FirefoxXpiUrl}', Value) = 1) then

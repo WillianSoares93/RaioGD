@@ -9890,7 +9890,7 @@ class App:
         # o instalador e o Raio novo não podem herdar a pasta temporária deste Raio (PyInstaller)
         os.environ["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
         try:
-            os.startfile(path)          # o Windows pede a permissão de administrador
+            os.startfile(path, "open", "/ATUALIZACAO=1")    # o Windows pede a permissão de administrador
         except OSError as ex:           # permissão recusada: o Raio continua aberto
             log(f"Atualização: instalador não foi aberto: {ex!r}")
             return
@@ -10623,7 +10623,8 @@ if __name__ == "__main__":
     if "--reset-firefox-extension" in sys.argv:   # instalação nova; código 2 = o Firefox está aberto
         if firefox_running():
             sys.exit(2)
-        forget_firefox_install(os.environ.get("APPDATA", ""))
+        n = forget_firefox_install(os.environ.get("APPDATA", ""))
+        log(f"Firefox: anotação da extensão apagada em {n} perfil(is)")
         sys.exit(0)
     if "--register-torrent" in sys.argv:     # chamado pelo instalador; código 2 = falta escolher no Windows
         err = torrent_assoc_set(True)
