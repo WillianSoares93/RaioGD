@@ -6953,6 +6953,39 @@ def download_update(info, progress=None, cancel=None):
     return path
 
 
+# ===================== Firefox (chamado só pelo instalador) =====================
+def firefox_running():
+    try:
+        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq firefox.exe", "/NH"], capture_output=True,
+                             timeout=20, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+        return b"firefox.exe" in out.lower()
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def forget_firefox_install(appdata):
+    """Apaga dos perfis a anotação de que a regra de instalar a extensão já rodou. Sem isso, o Firefox não instala de
+    novo uma extensão que o usuário removeu. Só essa linha é tirada; antes, fica uma cópia prefs.js.raio-bak."""
+    mark, changed = b'"browser.policies.runOncePerModification.extensionsInstall"', 0
+    base = os.path.join(appdata, "Mozilla", "Firefox", "Profiles")
+    for name in os.listdir(base) if os.path.isdir(base) else []:
+        path = os.path.join(base, name, "prefs.js")
+        try:
+            with open(path, "rb") as f:
+                lines = f.readlines()
+            kept = [x for x in lines if mark not in x]
+            if len(kept) == len(lines):
+                continue
+            shutil.copy2(path, path + ".raio-bak")
+            with open(path + ".raio-tmp", "wb") as f:
+                f.writelines(kept)
+            os.replace(path + ".raio-tmp", path)
+            changed += 1
+        except OSError as ex:
+            log(f"Firefox: não foi possível ajustar o perfil: {ex}")
+    return changed
+
+
 # ===================== Ajuda > Sobre =====================
 APP_NAME = "Raio Gerenciador de Downloads"
 APP_VERSION = "1.3"                 # só mude aqui: o GitHub Actions copia para o instalador e o version_info.txt
@@ -10586,6 +10619,11 @@ def install_extension_cli():
 if __name__ == "__main__":
     if "--install-extension" in sys.argv:
         install_extension_cli()
+        sys.exit(0)
+    if "--reset-firefox-extension" in sys.argv:   # instalação nova; código 2 = o Firefox está aberto
+        if firefox_running():
+            sys.exit(2)
+        forget_firefox_install(os.environ.get("APPDATA", ""))
         sys.exit(0)
     if "--register-torrent" in sys.argv:     # chamado pelo instalador; código 2 = falta escolher no Windows
         err = torrent_assoc_set(True)
