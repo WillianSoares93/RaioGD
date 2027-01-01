@@ -462,13 +462,13 @@
         item = model.cloneNode(true);
         const title = item.querySelector(".ytListItemViewModelTitle, yt-formatted-string, [role='text']");
         if (title) title.textContent = "Baixar playlist";
-        const icon = item.querySelector("svg");
-        if (icon) {
-          icon.setAttribute("viewBox", "0 0 24 24");
-          icon.style.cssText = "width:24px;height:24px;display:block;";
-          icon.innerHTML = '<path fill="#f5b301" d="M13 2 4.5 13.5H11L9.5 22 19 10h-6.5L13 2Z"/>';
-          const box = icon.parentElement;
-          if (box) box.style.cssText = "width:24px;height:24px;display:flex;align-items:center;justify-content:center;flex:none;";
+        const iconBox = item.querySelector(".ytListItemViewModelImageContainer");
+        if (iconBox) {
+          iconBox.innerHTML = "";
+          const bolt = document.createElement("span");
+          bolt.textContent = "⚡";
+          bolt.style.cssText = "font-size:18px;line-height:1;display:flex;align-items:center;justify-content:center;width:24px;height:24px;";
+          iconBox.append(bolt);
         }
       } else {
         item = document.createElement("div");
