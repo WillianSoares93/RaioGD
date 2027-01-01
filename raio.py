@@ -451,6 +451,18 @@ BLOCKED_HOSTS = {}
 BLOCKED_TTL = 600
 
 
+def disposition_name(cd):
+    """Nome do arquivo do cabeçalho Content-Disposition, ou "" se ele não trouxer nome."""
+    m = re.search(r"filename\*=(?:UTF-8'')?([^;]+)", cd or "", re.I)
+    if m:
+        name = urllib.parse.unquote(m.group(1).strip('" '))
+    else:
+        m = re.search(r'filename="?([^";]+)"?', cd or "", re.I)
+        name = m.group(1) if m else ""
+    name = re.sub(r'[<>:"/\\|?*]', "_", os.path.basename((name or "").strip()))
+    return name if name not in ("", ".", "..") else ""
+
+
 def probe(url, headers=None, timeout=20, use_cache=True):
     """Descobre tamanho, suporte a Range e nome do arquivo."""
     if use_cache:
@@ -491,15 +503,7 @@ def probe(url, headers=None, timeout=20, use_cache=True):
         if len(PROBE_CTYPE) > 200:
             PROBE_CTYPE.clear()
         PROBE_CTYPE[url] = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-        cd = r.headers.get("Content-Disposition", "")
-        name = None
-        m = re.search(r"filename\*=(?:UTF-8'')?([^;]+)", cd, re.I)
-        if m:
-            name = urllib.parse.unquote(m.group(1).strip('" '))
-        else:
-            m = re.search(r'filename="?([^";]+)"?', cd, re.I)
-            if m:
-                name = m.group(1)
+        name = disposition_name(r.headers.get("Content-Disposition", ""))
         if not name:
             name = urllib.parse.unquote(os.path.basename(urllib.parse.urlparse(r.geturl()).path))
     name = re.sub(r'[<>:"/\\|?*]', "_", name or "download") or "download"
@@ -2449,6 +2453,7 @@ class Download:
         self.probed = False  # já consultou tamanho/Range no servidor?
         self.one_time = False  # link de uso único interceptado antes do token: um pedido só, sem consulta prévia
         self.form = None       # campos do formulário de download (quando o pedido é POST)
+        self.real_name = ""    # nome que o servidor mandou na resposta (link de uso único sem nome conhecido)
         self.part_path = None          # arquivo parcial na pasta temporária (None = ao lado do destino)
         self.last_modified = ""         # cabeçalho Last-Modified do servidor
         self.description = self.category = ""
@@ -2630,16 +2635,22 @@ class Download:
 
     def _finalize(self):
         """Move o parcial para o destino (funciona entre discos) e aplica a data do servidor, se pedido."""
+        part = self.part
+        if self.real_name and (not self.name or "." not in self.name):
+            # o nome provisório era só o código do link: vale o nome que o servidor mandou na resposta
+            self.path = unique_path(self.folder, self.real_name)
+            self.name = os.path.basename(self.path)
+            self.dlog(f"nome real do servidor: {self.name}")
         if sys.platform.startswith("win"):
             try:
-                with open(self.part, "r+b") as f:
+                with open(part, "r+b") as f:
                     _set_sparse(f, False)
             except OSError:
                 pass
         try:
-            os.replace(self.part, self.path)
+            os.replace(part, self.path)
         except OSError:
-            shutil.move(self.part, self.path)
+            shutil.move(part, self.path)
         if GLOBAL.get("set_mtime") and self.last_modified:
             try:
                 t = parsedate_to_datetime(self.last_modified).timestamp()
@@ -2791,6 +2802,8 @@ class Download:
                                 self.size = int(r.headers.get("Content-Length") or 0)
                             except (TypeError, ValueError):
                                 pass
+                        if self.one_time and not self.real_name:
+                            self.real_name = disposition_name(r.headers.get("Content-Disposition", ""))
                         lm = r.headers.get("Last-Modified")
                         if lm:
                             if self.last_modified and lm != self.last_modified and not GLOBAL.get("ignore_mtime"):
@@ -7142,7 +7155,7 @@ def forget_firefox_install(appdata):
 
 # ===================== Ajuda > Sobre =====================
 APP_NAME = "Raio Gerenciador de Downloads"
-APP_VERSION = "1.4.5"                 # só mude aqui: o GitHub Actions copia para o instalador e o version_info.txt
+APP_VERSION = "1.4.6"                 # só mude aqui: o GitHub Actions copia para o instalador e o version_info.txt
 APP_AUTHOR = "Willian Soares"       # aparece em Ajuda > Sobre; deixe "" para não mostrar
 # Quando o site do Raio existir, preencha os dois endereços abaixo: os botões aparecem sozinhos em Ajuda > Sobre.
 APP_SITE = ""        # página do projeto (ex.: https://...)
