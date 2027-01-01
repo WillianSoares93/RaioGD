@@ -9727,6 +9727,8 @@ class App:
 
     def on_new_link(self, url, headers, name="", one_time=False, size=0, form=None):
         """Link vindo do navegador: mostra a janela de informação ou adiciona direto, conforme as Opções."""
+        if playlist_kind(url):
+            return self.open_url(url, headers)
         def proceed():
             if self.settings["show_start"]:
                 self.open_info(url, headers, name, one_time=one_time, size=size, form=form)
