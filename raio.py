@@ -2993,6 +2993,12 @@ def safe_folder_name(name, default="Playlist"):
 def playlist_probe(url, headers, s):
     """Lista as faixas de uma playlist sem baixar nada (yt-dlp --flat-playlist): título, dono e, para cada item,
     posição, id, título e duração. Itens privados/apagados vêm marcados como indisponíveis (ok=False)."""
+    # mix do YouTube: o id é "RD" + id do vídeo-semente, e a página /playlist dele é "unviewable";
+    # o yt-dlp só lê o mix pelo endereço do vídeo com a lista junto
+    q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+    lst = (q.get("list") or [""])[0]
+    if lst.startswith("RD") and len(lst) > 13 and not (q.get("v") or [""])[0]:
+        url = f"https://www.youtube.com/watch?v={lst[2:13]}&list={lst}"
     cmd = [c for c in ytdlp_base(s, url, headers) if c != "--no-playlist"]
     cmd += ["--yes-playlist", "--flat-playlist", "--playlist-end", str(PLAYLIST_MAX), "--ignore-errors", "-J", url]
     try:
@@ -7168,7 +7174,7 @@ def forget_firefox_install(appdata):
 
 # ===================== Ajuda > Sobre =====================
 APP_NAME = "Raio Gerenciador de Downloads"
-APP_VERSION = "1.4.10"                 # só mude aqui: o GitHub Actions copia para o instalador e o version_info.txt
+APP_VERSION = "1.4.11"                 # só mude aqui: o GitHub Actions copia para o instalador e o version_info.txt
 APP_AUTHOR = "Willian Soares"       # aparece em Ajuda > Sobre; deixe "" para não mostrar
 # Quando o site do Raio existir, preencha os dois endereços abaixo: os botões aparecem sozinhos em Ajuda > Sobre.
 APP_SITE = ""        # página do projeto (ex.: https://...)
