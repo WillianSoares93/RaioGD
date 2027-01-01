@@ -395,11 +395,11 @@ def http_open(request, timeout=20):
         return r
 
 
-def req(url, headers=None):
+def req(url, headers=None, data=None):
     # Accept / Accept-Language: o navegador sempre manda; alguns servidores e firewalls recusam (403) quem não manda
     h = {"User-Agent": GLOBAL.get("ua") or UA, "Accept": "*/*", "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8"}
     h.update(headers or {})
-    return urllib.request.Request(url, headers=h)
+    return urllib.request.Request(url, headers=h, data=data)
 
 
 def _err_body(ex):
@@ -2447,6 +2447,8 @@ class Download:
         self.name = self.path = self.size = None
         self.resumable = False
         self.probed = False  # já consultou tamanho/Range no servidor?
+        self.one_time = False  # link de uso único interceptado antes do token: um pedido só, sem consulta prévia
+        self.form = None       # campos do formulário de download (quando o pedido é POST)
         self.part_path = None          # arquivo parcial na pasta temporária (None = ao lado do destino)
         self.last_modified = ""         # cabeçalho Last-Modified do servidor
         self.description = self.category = ""
@@ -2488,7 +2490,8 @@ class Download:
         j = {k: getattr(self, k) for k in
              ("url", "folder", "conns", "name", "path", "size", "resumable", "segs", "status",
               "headers", "probed", "description", "category", "show_msg", "limit_remember",
-              "queued", "added", "last_try", "part_path", "last_modified", "auto_cat", "smart_done")}
+              "queued", "added", "last_try", "part_path", "last_modified", "auto_cat", "smart_done",
+              "one_time", "form")}
         # o limite só é guardado se o usuário marcou "Lembrar configurações de velocidade"
         j["limit_kbps"] = self.limit_kbps if self.limit_remember else 0
         return j
@@ -2506,6 +2509,8 @@ class Download:
         o.limit_remember = bool(d.get("limit_remember"))
         o.queued = bool(d.get("queued"))
         o.auto_cat, o.smart_done = bool(d.get("auto_cat")), bool(d.get("smart_done"))
+        o.one_time = bool(d.get("one_time"))
+        o.form = d.get("form") if isinstance(d.get("form"), dict) else None
         o.part_path = d.get("part_path") if isinstance(d.get("part_path"), str) else None
         o.last_modified = d.get("last_modified") if isinstance(d.get("last_modified"), str) else ""
         for k in ("added", "last_try"):
@@ -2648,6 +2653,11 @@ class Download:
             self.failed, self.error, self.status = False, "", "Baixando"
             self.last_try = time.time()
             os.makedirs(self.folder, exist_ok=True)
+            if self.one_time:
+                # link de uso único: consultar antes consumiria o token. O único pedido é o download em si,
+                # numa conexão só e sem retomada; nome e tamanho vêm da página ou da resposta do servidor.
+                self.probed, self.resumable = True, False
+                self.dlog("link de uso único: baixando sem consulta prévia, numa conexão só")
             if not self.probed:
                 size, resumable, name = probe(self.url, self.headers)
                 self.size, self.resumable = size or 0, resumable      # None (servidor sem Content-Length) = 0 = desconhecido
@@ -2771,7 +2781,16 @@ class Download:
                     h = dict(self.headers)
                     if self.resumable:
                         h["Range"] = f"bytes={seg[2]}-{seg[1] if seg[1] >= 0 else ''}"
-                    with http_open(req(self.url, h), 20) as r:
+                    data = None
+                    if self.form:
+                        data = urllib.parse.urlencode(self.form).encode()
+                        h.setdefault("Content-Type", "application/x-www-form-urlencoded")
+                    with http_open(req(self.url, h, data), 20) as r:
+                        if not self.size:
+                            try:
+                                self.size = int(r.headers.get("Content-Length") or 0)
+                            except (TypeError, ValueError):
+                                pass
                         lm = r.headers.get("Last-Modified")
                         if lm:
                             if self.last_modified and lm != self.last_modified and not GLOBAL.get("ignore_mtime"):
@@ -2821,7 +2840,8 @@ class Download:
                     self.seg_err[id(seg)] = f"\u2014 {type(ex).__name__}: {str(ex)[:60]}"
                     self.dlog(f"conexão em {seg[0] / 1048576:.0f} MB falhou após {time.monotonic() - t_open:.1f} s "
                               f"(tentativa {tries}): {type(ex).__name__}: {str(ex)[:120]}")
-                    if tries > 6:
+                    if tries > (0 if self.one_time else 6):
+                        # link de uso único não aceita segunda tentativa: o token já foi usado
                         self.error, self.failed = str(ex), True
                         st[id(seg)] = "Erro"
                         return False
@@ -4527,7 +4547,15 @@ class Bridge(BaseHTTPRequestHandler):
                     why = self._blocked_by_server(url, h, clean(j.get("mime")), clean(j.get("filename")))
                     if why:      # o servidor bloqueia o Raio: 409 = a extensão não cancela e o navegador baixa normalmente
                         return self._send(409, {"ok": False, "ignored": why})
-            INBOX.put({"url": url, "headers": h, "name": clean(j.get("filename"))})
+            form = None
+            if isinstance(j.get("form"), dict):
+                form = {clean(k)[:80]: clean(v)[:2000] for k, v in list(j["form"].items())[:20] if clean(k)}
+            try:
+                size = max(0, int(j.get("size") or 0))
+            except (TypeError, ValueError):
+                size = 0
+            INBOX.put({"url": url, "headers": h, "name": clean(j.get("filename")),
+                       "one_time": bool(j.get("one_time")), "size": size, "form": form})
             self._send(200, {"ok": True})
         except Exception:
             self._send(400, {"error": "json"})
@@ -4751,8 +4779,9 @@ class InfoDialog:
     """Janela exibida antes de iniciar um download: URL, categoria, pasta/nome, descrição.
     Botões: Baixar mais tarde / Iniciar download / Cancelar."""
 
-    def __init__(self, app, url, headers, hint=""):
+    def __init__(self, app, url, headers, hint="", one_time=False, size=0, form=None):
         self.app, self.url, self.headers = app, url, headers
+        self.one_time, self.form = one_time, form
         self.cats = app.settings["categories"]  # mesmo dict das configurações
         self.result = {}      # preenchido pela thread de consulta ao servidor
         self.info = None      # (tamanho, aceita_range, nome) quando a consulta termina
@@ -4776,6 +4805,10 @@ class InfoDialog:
         self.remember = tk.BooleanVar(value=bool(self.cats[cat].get("remember")))
         self.desc_var = tk.StringVar()
         self.size_var = tk.StringVar(value="Obtendo...")
+        if one_time:
+            # sem consulta prévia (consumiria o token): vale o tamanho que a página informou, se veio
+            self.info = (size or None, False, self.guess)
+            self.size_var.set(fmt_size(size, 2).replace(".", ",") if size else "Desconhecido")
         self.path_var.set(os.path.join(self.cats[cat]["folder"], self.guess))
 
         # URL (somente leitura, mas dá para selecionar e copiar)
@@ -4840,7 +4873,8 @@ class InfoDialog:
         self.refresh_paths()
         self.place_window()
 
-        threading.Thread(target=self._probe_thread, daemon=True).start()
+        if not one_time:
+            threading.Thread(target=self._probe_thread, daemon=True).start()
         self.poll()
         self.poll_smart()
 
@@ -4894,7 +4928,7 @@ class InfoDialog:
         self.result["done"] = True
 
     def poll(self):
-        if not self.win.winfo_exists():
+        if self.one_time or not self.win.winfo_exists():
             return
         if not self.result.get("done"):
             self.win.after(150, self.poll)
@@ -5095,7 +5129,8 @@ class InfoDialog:
         auto = (not self.cat_touched and cat in self.cats and
                 os.path.normpath(os.path.dirname(path)) == os.path.normpath(self.cats[cat]["folder"]))
         ok = self.app.register(self.win, self.url, self.headers, path, cat, self.desc_var.get().strip(),
-                               self.info, self.remember.get(), start, auto=auto)
+                               self.info, self.remember.get(), start, auto=auto,
+                               one_time=self.one_time, form=self.form)
         if ok:
             self.release_new_cats(keep=cat)
             self.win.destroy()
@@ -7107,7 +7142,7 @@ def forget_firefox_install(appdata):
 
 # ===================== Ajuda > Sobre =====================
 APP_NAME = "Raio Gerenciador de Downloads"
-APP_VERSION = "1.4.4"                 # só mude aqui: o GitHub Actions copia para o instalador e o version_info.txt
+APP_VERSION = "1.4.5"                 # só mude aqui: o GitHub Actions copia para o instalador e o version_info.txt
 APP_AUTHOR = "Willian Soares"       # aparece em Ajuda > Sobre; deixe "" para não mostrar
 # Quando o site do Raio existir, preencha os dois endereços abaixo: os botões aparecem sozinhos em Ajuda > Sobre.
 APP_SITE = ""        # página do projeto (ex.: https://...)
@@ -9093,7 +9128,8 @@ class App:
             i += 1
         return p
 
-    def register(self, parent, url, headers, path, category, description, info, remember, start, auto=False):
+    def register(self, parent, url, headers, path, category, description, info, remember, start, auto=False,
+                 one_time=False, form=None):
         """Valida o destino escolhido na janela de informação e adiciona o download.
         Retorna True se foi adicionado (a janela pode fechar)."""
         folder, name = os.path.split(path)
@@ -9119,6 +9155,7 @@ class App:
         self.add(url, folder, self.settings["conns"], headers,
                  name=os.path.basename(path), path=path, size=size, resumable=resumable,
                  probed=bool(info), description=description, category=category, auto_cat=bool(auto),
+                 one_time=one_time, form=form,
                  status="Na fila" if start else "Pausado", queued=not start)
         cats = self.settings["categories"]
         if remember and category in cats:
@@ -9127,12 +9164,12 @@ class App:
         save_cfg(self.settings)
         return True
 
-    def open_info(self, url, headers=None, hint=""):
+    def open_info(self, url, headers=None, hint="", one_time=False, size=0, form=None):
         if is_magnet(url):
             return self.open_torrent(magnet=url)
         if is_torrent_url(url, hint):
             return self.fetch_torrent_url(url, headers or {}, hint)
-        InfoDialog(self, url, headers or {}, hint)
+        InfoDialog(self, url, headers or {}, hint, one_time=one_time, size=size, form=form)
 
     def add_dialog(self, url=""):
         """Pede só a URL; em seguida abre a janela 'Informação do arquivo de download'."""
@@ -9664,22 +9701,24 @@ class App:
                            f"Este endereço já está na lista:\n\n{dup.name or guess_name(url)}\n\nAdicionar mesmo assim?",
                            [("Sim", proceed), ("Não", None)])
 
-    def add_silent(self, url, headers, start, name=""):
+    def add_silent(self, url, headers, start, name="", one_time=False, size=0, form=None):
         """Adiciona sem mostrar a janela 'Informação do arquivo' (pasta pela categoria, nome pelo servidor)."""
         if is_magnet(url) or is_torrent_url(url, name):    # torrent sempre pergunta quais arquivos baixar
             return self.open_info(url, headers, name)
         cats = self.settings["categories"]
         cat = self.pick_category(name or guess_name(url), url)
         return self.add(url, cats[cat]["folder"], self.settings["conns"], headers, category=cat, auto_cat=True,
+                        name=name or guess_name(url), size=size or None, one_time=one_time, form=form,
                         status="Na fila" if start else "Pausado", queued=not start)
 
-    def on_new_link(self, url, headers, name=""):
+    def on_new_link(self, url, headers, name="", one_time=False, size=0, form=None):
         """Link vindo do navegador: mostra a janela de informação ou adiciona direto, conforme as Opções."""
         def proceed():
             if self.settings["show_start"]:
-                self.open_info(url, headers, name)
+                self.open_info(url, headers, name, one_time=one_time, size=size, form=form)
             else:
-                self.add_silent(url, headers, start=not self.settings["start_queue_only"], name=name)
+                self.add_silent(url, headers, start=not self.settings["start_queue_only"], name=name,
+                                one_time=one_time, size=size, form=form)
 
         self.check_duplicate(url, proceed)
 
@@ -10274,10 +10313,13 @@ class App:
                     log(f"Vídeo: {ex!r}")
                 continue
             try:
-                self.on_new_link(j["url"], j["headers"], j.get("name", ""))
+                self.on_new_link(j["url"], j["headers"], j.get("name", ""),
+                                 one_time=bool(j.get("one_time")), size=j.get("size") or 0, form=j.get("form"))
             except Exception:
                 # se a janela falhar por qualquer motivo, não perde o download: adiciona com os padrões
-                self.add(j["url"], DEFAULT_FOLDER, self.settings["conns"], j["headers"])
+                self.add(j["url"], DEFAULT_FOLDER, self.settings["conns"], j["headers"],
+                         name=j.get("name") or guess_name(j["url"]), size=j.get("size") or None,
+                         one_time=bool(j.get("one_time")), form=j.get("form"))
         active = [d for d in self.items if d.status == "Baixando"]
         for d in self.items:
             if d.status == "Na fila" and len(active) < self.settings["max_active"]:
