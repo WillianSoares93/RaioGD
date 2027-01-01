@@ -7155,7 +7155,7 @@ def forget_firefox_install(appdata):
 
 # ===================== Ajuda > Sobre =====================
 APP_NAME = "Raio Gerenciador de Downloads"
-APP_VERSION = "1.4.6"                 # só mude aqui: o GitHub Actions copia para o instalador e o version_info.txt
+APP_VERSION = "1.4.7"                 # só mude aqui: o GitHub Actions copia para o instalador e o version_info.txt
 APP_AUTHOR = "Willian Soares"       # aparece em Ajuda > Sobre; deixe "" para não mostrar
 # Quando o site do Raio existir, preencha os dois endereços abaixo: os botões aparecem sozinhos em Ajuda > Sobre.
 APP_SITE = ""        # página do projeto (ex.: https://...)
@@ -8290,7 +8290,8 @@ class PlaylistDialog:
         self.pl, self.checked, self.q, self.closed = None, {}, queue.Queue(), False
         win = self.win = tk.Toplevel(app.root)
         win.title("Playlist do YouTube")
-        win.transient(app.root)
+        # sem transient(app.root): com o Raio só na bandeja (janela principal escondida), uma janela
+        # dependente dela nasce escondida junto e a playlist nunca aparece
         win.protocol("WM_DELETE_WINDOW", self.close)
         win.bind("<Escape>", self.on_escape)
         self.body = ttk.Frame(win, padding=12)
