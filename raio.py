@@ -3006,7 +3006,18 @@ def playlist_probe(url, headers, s):
         info = json.loads(r.stdout)
     except ValueError:
         raise MediaError("Resposta inesperada do yt-dlp.")
-    entries = [e for e in (info.get("entries") or []) if e]
+    if not isinstance(info, dict):
+        raise MediaError("Não foi possível ler esta playlist.")
+    entries = []
+    def collect(items):
+        for e in items or []:
+            if not isinstance(e, dict):
+                continue
+            if isinstance(e.get("entries"), list):   # playlist dentro de playlist (mixes): achata
+                collect(e["entries"])
+            else:
+                entries.append(e)
+    collect(info.get("entries"))
     if not entries:
         raise MediaError("Esta playlist está vazia ou é privada (listas privadas pedem login no navegador).")
     tracks = []
@@ -7155,7 +7166,7 @@ def forget_firefox_install(appdata):
 
 # ===================== Ajuda > Sobre =====================
 APP_NAME = "Raio Gerenciador de Downloads"
-APP_VERSION = "1.4.7"                 # só mude aqui: o GitHub Actions copia para o instalador e o version_info.txt
+APP_VERSION = "1.4.8"                 # só mude aqui: o GitHub Actions copia para o instalador e o version_info.txt
 APP_AUTHOR = "Willian Soares"       # aparece em Ajuda > Sobre; deixe "" para não mostrar
 # Quando o site do Raio existir, preencha os dois endereços abaixo: os botões aparecem sozinhos em Ajuda > Sobre.
 APP_SITE = ""        # página do projeto (ex.: https://...)
