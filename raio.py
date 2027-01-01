@@ -2994,7 +2994,7 @@ def playlist_probe(url, headers, s):
     """Lista as faixas de uma playlist sem baixar nada (yt-dlp --flat-playlist): título, dono e, para cada item,
     posição, id, título e duração. Itens privados/apagados vêm marcados como indisponíveis (ok=False)."""
     cmd = [c for c in ytdlp_base(s, url, headers) if c != "--no-playlist"]
-    cmd += ["--flat-playlist", "--playlist-end", str(PLAYLIST_MAX), "--ignore-errors", "-J", url]
+    cmd += ["--yes-playlist", "--flat-playlist", "--playlist-end", str(PLAYLIST_MAX), "--ignore-errors", "-J", url]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
                            timeout=180, stdin=subprocess.DEVNULL, creationflags=NOWIN)
@@ -3007,6 +3007,7 @@ def playlist_probe(url, headers, s):
     except ValueError:
         raise MediaError("Resposta inesperada do yt-dlp.")
     if not isinstance(info, dict):
+        log(f"playlist: yt-dlp devolveu {str(info)[:80]!r} para {url} (rc={r.returncode}) stderr: {r.stderr.strip()[-300:]}")
         raise MediaError("Não foi possível ler esta playlist.")
     entries = []
     def collect(items):
@@ -7167,7 +7168,7 @@ def forget_firefox_install(appdata):
 
 # ===================== Ajuda > Sobre =====================
 APP_NAME = "Raio Gerenciador de Downloads"
-APP_VERSION = "1.4.9"                 # só mude aqui: o GitHub Actions copia para o instalador e o version_info.txt
+APP_VERSION = "1.4.10"                 # só mude aqui: o GitHub Actions copia para o instalador e o version_info.txt
 APP_AUTHOR = "Willian Soares"       # aparece em Ajuda > Sobre; deixe "" para não mostrar
 # Quando o site do Raio existir, preencha os dois endereços abaixo: os botões aparecem sozinhos em Ajuda > Sobre.
 APP_SITE = ""        # página do projeto (ex.: https://...)
