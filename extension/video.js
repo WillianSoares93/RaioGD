@@ -423,6 +423,67 @@
   addEventListener("resize", () => place());
   document.addEventListener("fullscreenchange", () => { if (document.fullscreenElement) hideAll(); });
 
+  // ---------- "Baixar playlist" no menu de três pontos do YouTube ----------
+  // Ao abrir o menu de um cartão de playlist (página inicial, busca, lateral), entra um item a mais no
+  // popup do próprio YouTube. Clicar manda o endereço da playlist para o Raio, que abre a janela dela.
+  let lastPlaylist = { url: "", t: 0 };
+  function playlistUrlOf(node) {
+    const card = node && node.closest ? node.closest(
+      "ytd-rich-item-renderer,ytd-video-renderer,ytd-compact-video-renderer,ytd-playlist-renderer," +
+      "ytd-grid-video-renderer,yt-lockup-view-model,ytd-rich-grid-media") : null;
+    const a = card ? card.querySelector('a[href*="list="]') : null;
+    if (!a) return "";
+    try {
+      const list = new URL(a.href).searchParams.get("list");
+      return list ? "https://www.youtube.com/playlist?list=" + encodeURIComponent(list) : "";
+    } catch (e) { return ""; }
+  }
+  if (/(^|\.)youtube\.com$/i.test(location.hostname)) {
+    addEventListener("click", (e) => {
+      const url = playlistUrlOf(e.target);
+      if (url) lastPlaylist = { url, t: Date.now() };
+    }, true);
+    const inject = () => {
+      if (!lastPlaylist.url || Date.now() - lastPlaylist.t > 3000) return;
+      const popup = document.querySelector(
+        "yt-sheet-view-model yt-list-view-model[role='menu']," +
+        "ytd-menu-popup-renderer tp-yt-paper-listbox, tp-yt-iron-dropdown [role='menu']");
+      if (!popup || popup.querySelector("[data-raio-playlist]")) return;
+      // clona um item do próprio menu para o nosso ficar igual aos outros (ícone, espaçamento, tema)
+      const model = popup.querySelector("yt-list-item-view-model, ytd-menu-service-item-renderer");
+      let item;
+      if (model) {
+        item = model.cloneNode(true);
+        const title = item.querySelector(".ytListItemViewModelTitle, yt-formatted-string, [role='text']");
+        if (title) title.textContent = "Baixar playlist";
+        const icon = item.querySelector("svg");
+        if (icon) {
+          const img = document.createElement("img");
+          img.src = "data:image/png;base64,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";
+          img.alt = "";
+          img.style.cssText = "width:24px;height:24px;display:block;";
+          icon.replaceWith(img);
+        }
+      } else {
+        item = document.createElement("div");
+        item.textContent = "⚡ Baixar playlist";
+        item.style.cssText = "display:flex;align-items:center;min-height:36px;padding:0 16px;cursor:pointer;" +
+          "font-family:Roboto,Arial,sans-serif;font-size:14px;color:var(--yt-spec-text-primary,#0f0f0f);";
+      }
+      item.dataset.raioPlaylist = "1";
+      item.addEventListener("click", async (e) => {
+        if (!e.isTrusted) return;
+        e.stopPropagation();
+        e.preventDefault();
+        const url = lastPlaylist.url;
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        await send({ type: "download-direct", url, referrer: location.href });
+      }, true);
+      popup.append(item);
+    };
+    new MutationObserver(inject).observe(document.documentElement, { childList: true, subtree: true });
+  }
+
   // gancho de teste (não existe no navegador)
   if (globalThis.__PYDM_TEST__) {
     Object.assign(globalThis.__PYDM_TEST__, {

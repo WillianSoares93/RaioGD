@@ -246,6 +246,19 @@ const HANDLERS = {
     const ok = await sendToPyDM(String(msg.url || ""), String(msg.referrer || ""),
       { manual: true, extra: await sniffedExtra(sender, msg) });
     return { ok };
+  },
+  // link de uso único interceptado antes do clique (1fichier): o Raio faz o primeiro pedido
+  "one-time-download": async (msg, sender) => {
+    try {
+      if (!(await isEnabled())) return { ok: false };
+      const ok = await sendToPyDM(String(msg.url || ""), String(msg.referrer || ""), {
+        manual: true, one_time: true, filename: String(msg.filename || ""),
+        size: Number(msg.size) || 0, form: msg.form || null
+      });
+      return { ok };
+    } catch (e) {
+      return { ok: false };
+    }
   }
 };
 
@@ -298,9 +311,21 @@ async function handOverToRaio(item) {
   }
 }
 
+// Chama a API de downloads por callback e lê o runtime.lastError: sem isso, cancelar/apagar um download
+// que já saiu da lista do navegador vira o erro "Unchecked runtime.lastError: Invalid downloadId".
+function dlCall(fn) {
+  return new Promise((resolve) => {
+    try {
+      fn((result) => { void chrome.runtime.lastError; resolve(result); });
+    } catch (e) {
+      resolve(undefined);
+    }
+  });
+}
+
 async function dropBrowserDownload(id) {
-  try { await chrome.downloads.cancel(id); } catch (e) {}
-  try { await chrome.downloads.erase({ id }); } catch (e) {}
+  await dlCall((cb) => chrome.downloads.cancel(id, cb));
+  await dlCall((cb) => chrome.downloads.erase({ id }, cb));
 }
 
 // (só o Chromium tem este evento; o Firefox usa o onCreated, mais abaixo)
@@ -321,11 +346,11 @@ async function takeFromFirefox(item) {
   if (item.byExtensionId || item.state !== "in_progress" || !(await isEnabled())) return;
   if (!/^https?:/i.test(item.url)) return;
   let paused = false;
-  try { await chrome.downloads.pause(item.id); paused = true; } catch (e) {}
+  await dlCall((cb) => chrome.downloads.pause(item.id, cb)); paused = true;
   if (await handOverToRaio(item)) {
     await dropBrowserDownload(item.id);
   } else if (paused) {
-    try { await chrome.downloads.resume(item.id); } catch (e) {}
+    await dlCall((cb) => chrome.downloads.resume(item.id, cb));
   }
 }
 
@@ -335,7 +360,7 @@ chrome.downloads.onCreated.addListener((item) => {
   if (!chrome.downloads.onDeterminingFilename) return takeFromFirefox(item);
   setTimeout(async () => {
     if (handledDownloads.has(item.id)) return;
-    const [cur] = await chrome.downloads.search({ id: item.id }).catch(() => []);
+    const [cur] = (await dlCall((cb) => chrome.downloads.search({ id: item.id }, cb))) || [];
     if (!cur || cur.state !== "in_progress") return;   // já terminou, foi cancelado ou apagado
     if (await handOverToRaio(cur)) await dropBrowserDownload(cur.id);
   }, 2500);
