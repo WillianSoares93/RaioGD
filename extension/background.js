@@ -244,7 +244,7 @@ const HANDLERS = {
   // arquivo de vídeo com endereço direto: baixa pelo motor normal do Raio
   "download-direct": async (msg, sender) => {
     const ok = await sendToPyDM(String(msg.url || ""), String(msg.referrer || ""),
-      { manual: true, extra: await sniffedExtra(sender, msg) });
+      { manual: true, playlist: !!msg.playlist, extra: await sniffedExtra(sender, msg) });
     return { ok };
   },
   // link de uso único interceptado antes do clique (1fichier): o Raio faz o primeiro pedido
