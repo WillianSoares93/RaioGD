@@ -88,7 +88,7 @@ DEFAULT_CATEGORIES = {
 
 # ---- padrões das novas opções (inspirados no IDM) ----
 DEFAULT_CAPTURE_EXTS = ("3GP 7Z AAC ACE AIF APK ARJ ASF AVI BIN BZ2 EXE GZ GZIP IMG ISO LZH M4A M4V MKV MOV "
-                        "MP3 MP4 MPA MPE MPEG MPG MSI MSU OGG OGV PDF PLJ PPS PPT QT R0* R1* RA RAR RM RMVB "
+                        "MP3 MP4 MPA MPE MPEG MPG MSI MSU OGG OGV PDF PKG PLJ PPS PPT QT R0* R1* RA RAR RM RMVB "
                         "SEA SIT SITX TAR TIF TIFF TORRENT WAV WMA WMV Z ZIP").split()
 DEFAULT_EXCLUDE_SITES = ["*.update.microsoft.com", "download.windowsupdate.com", "*.download.windowsupdate.com",
                          "siteseal.thawte.com", "ecom.cimetz.com", "*.voice2page.com"]
@@ -524,7 +524,8 @@ def load_cfg():
          "schedule": copy.deepcopy(DEFAULT_SCHEDULE),
          "clip_auto": False, "browsers": copy.deepcopy(DEFAULT_BROWSERS), "keys": dict(DEFAULT_KEYS),
          "menu": dict(DEFAULT_MENU), "menu_title": DEFAULT_MENU_TITLE,
-         "capture_exts": list(DEFAULT_CAPTURE_EXTS), "exclude_sites": list(DEFAULT_EXCLUDE_SITES),
+         "capture_exts": list(DEFAULT_CAPTURE_EXTS), "pkg_ext_added": False,
+         "exclude_sites": list(DEFAULT_EXCLUDE_SITES),
          "exclude_addrs": [], "set_mtime": False, "ignore_mtime": False, "temp_folder": "",
          "show_start": True, "start_queue_only": False, "show_final_later": True, "show_final_batch": True,
          "dup_action": "ask", "manual_ua": UA, "progress_ui": dict(DEFAULT_PROGRESS_UI),
@@ -597,6 +598,7 @@ def load_cfg():
         for key in ("capture_exts", "exclude_sites", "exclude_addrs"):
             if isinstance(j.get(key), list):
                 s[key] = [str(x).strip() for x in j[key] if str(x).strip()]
+        s["pkg_ext_added"] = bool(j.get("pkg_ext_added"))
         for key, default in (("menu", DEFAULT_MENU), ("progress_ui", DEFAULT_PROGRESS_UI)):
             if isinstance(j.get(key), dict):
                 for k in default:
@@ -665,6 +667,10 @@ def load_cfg():
         if not any(str(x).upper() == "TORRENT" for x in s.get("capture_exts", [])):
             s.setdefault("capture_exts", []).append("TORRENT")
         t["ext_added"] = True
+    if not s.get("pkg_ext_added"):  # uma vez: passa a capturar os arquivos .pkg do navegador
+        if not any(str(x).upper() == "PKG" for x in s.get("capture_exts", [])):
+            s.setdefault("capture_exts", []).append("PKG")
+        s["pkg_ext_added"] = True
     return s
 
 
@@ -7086,7 +7092,7 @@ def forget_firefox_install(appdata):
 
 # ===================== Ajuda > Sobre =====================
 APP_NAME = "Raio Gerenciador de Downloads"
-APP_VERSION = "1.4.1"                 # só mude aqui: o GitHub Actions copia para o instalador e o version_info.txt
+APP_VERSION = "1.4.2"                 # só mude aqui: o GitHub Actions copia para o instalador e o version_info.txt
 APP_AUTHOR = "Willian Soares"       # aparece em Ajuda > Sobre; deixe "" para não mostrar
 # Quando o site do Raio existir, preencha os dois endereços abaixo: os botões aparecem sozinhos em Ajuda > Sobre.
 APP_SITE = ""        # página do projeto (ex.: https://...)
