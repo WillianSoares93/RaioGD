@@ -693,6 +693,13 @@ def guess_name(url):
     return re.sub(r'[<>:"/\\|?*]', "_", n) or "download"
 
 
+def initial_name(url, hint=""):
+    """Nome provisório da janela de informação: o que o navegador já conhece (captura automática) vale mais
+    que o código tirado da URL; a consulta ao servidor pode corrigir depois."""
+    n = re.sub(r'[<>:"/\\|?*]', "_", os.path.basename((hint or "").strip()))
+    return n or guess_name(url)
+
+
 def category_for(name, cats):
     """Escolhe a categoria pela extensão do arquivo."""
     ext = os.path.splitext(name)[1].lower().lstrip(".")
@@ -4407,8 +4414,10 @@ class Bridge(BaseHTTPRequestHandler):
     @staticmethod
     def _blocked_by_server(url, headers, mime="", filename=""):
         """Confere o link antes de o Raio assumir o download. Retorna o motivo se o servidor recusa o Raio (HTTP
-        401/403/429, como o bloqueio do Cloudflare que deixa passar só o navegador); senão "". Falhas de rede e
-        outros erros não contam: seguem o caminho normal (a janela do Raio mostra o erro)."""
+        401/403/429, como o bloqueio do Cloudflare que deixa passar só o navegador, ou 404/410 de link expirado
+        ou de uso único, como o do 1fichier: o pedido do navegador já consumiu o token e repetir o endereço no
+        Raio não funciona, então o download fica com o navegador, que já está recebendo o arquivo); senão "".
+        Falhas de rede e outros erros não contam: seguem o caminho normal (a janela do Raio mostra o erro)."""
         host = (urllib.parse.urlparse(url).hostname or "").lower()
         if BLOCKED_HOSTS.get(host, 0) > time.time():
             log(f"Devolvido ao navegador (site bloqueou o Raio há pouco): {host}")
@@ -4416,11 +4425,13 @@ class Bridge(BaseHTTPRequestHandler):
         try:
             res = probe(url, headers, timeout=8, use_cache=False)
         except urllib.error.HTTPError as ex:
-            if ex.code not in (401, 403, 429):
+            if ex.code not in (401, 403, 404, 410, 429):
                 return ""
             if is_cloudflare_block(ex):
                 BLOCKED_HOSTS[host] = time.time() + BLOCKED_TTL
                 why = "bloqueado pelo Cloudflare"
+            elif ex.code in (404, 410):
+                why = f"link expirado ou de uso único (HTTP {ex.code})"
             else:
                 why = f"o servidor recusou o Raio (HTTP {ex.code})"
             log(f"Devolvido ao navegador: {host}: {why}")
@@ -4747,9 +4758,9 @@ class InfoDialog:
         self.info = None      # (tamanho, aceita_range, nome) quando a consulta termina
         self.cat_touched = False
 
-        self.guess = guess_name(url)
+        self.guess = initial_name(url, hint)
         self.new_cats = set()       # categorias criadas só como sugestão por esta janela
-        cat = self.pick(hint or self.guess)   # nome que o navegador já conhece, ou o da URL
+        cat = self.pick(self.guess)   # nome que o navegador já conhece, ou o da URL
 
         win = self.win = tk.Toplevel(app.root)
         win.title("Informação do arquivo de download")
@@ -7096,7 +7107,7 @@ def forget_firefox_install(appdata):
 
 # ===================== Ajuda > Sobre =====================
 APP_NAME = "Raio Gerenciador de Downloads"
-APP_VERSION = "1.4.3"                 # só mude aqui: o GitHub Actions copia para o instalador e o version_info.txt
+APP_VERSION = "1.4.4"                 # só mude aqui: o GitHub Actions copia para o instalador e o version_info.txt
 APP_AUTHOR = "Willian Soares"       # aparece em Ajuda > Sobre; deixe "" para não mostrar
 # Quando o site do Raio existir, preencha os dois endereços abaixo: os botões aparecem sozinhos em Ajuda > Sobre.
 APP_SITE = ""        # página do projeto (ex.: https://...)
