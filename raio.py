@@ -4579,7 +4579,8 @@ class Bridge(BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 size = 0
             INBOX.put({"url": url, "headers": h, "name": clean(j.get("filename")),
-                       "one_time": bool(j.get("one_time")), "size": size, "form": form})
+                       "one_time": bool(j.get("one_time")), "size": size, "form": form,
+                       "playlist": bool(j.get("playlist"))})
             self._send(200, {"ok": True})
         except Exception:
             self._send(400, {"error": "json"})
@@ -7166,7 +7167,7 @@ def forget_firefox_install(appdata):
 
 # ===================== Ajuda > Sobre =====================
 APP_NAME = "Raio Gerenciador de Downloads"
-APP_VERSION = "1.4.8"                 # só mude aqui: o GitHub Actions copia para o instalador e o version_info.txt
+APP_VERSION = "1.4.9"                 # só mude aqui: o GitHub Actions copia para o instalador e o version_info.txt
 APP_AUTHOR = "Willian Soares"       # aparece em Ajuda > Sobre; deixe "" para não mostrar
 # Quando o site do Raio existir, preencha os dois endereços abaixo: os botões aparecem sozinhos em Ajuda > Sobre.
 APP_SITE = ""        # página do projeto (ex.: https://...)
@@ -9736,8 +9737,10 @@ class App:
                         name=name or guess_name(url), size=size or None, one_time=one_time, form=form,
                         status="Na fila" if start else "Pausado", queued=not start)
 
-    def on_new_link(self, url, headers, name="", one_time=False, size=0, form=None):
+    def on_new_link(self, url, headers, name="", one_time=False, size=0, form=None, playlist=False):
         """Link vindo do navegador: mostra a janela de informação ou adiciona direto, conforme as Opções."""
+        if playlist:
+            return self.open_playlist(url, headers)
         if playlist_kind(url):
             return self.open_url(url, headers)
         def proceed():
@@ -10341,7 +10344,8 @@ class App:
                 continue
             try:
                 self.on_new_link(j["url"], j["headers"], j.get("name", ""),
-                                 one_time=bool(j.get("one_time")), size=j.get("size") or 0, form=j.get("form"))
+                                 one_time=bool(j.get("one_time")), size=j.get("size") or 0, form=j.get("form"),
+                                 playlist=bool(j.get("playlist")))
             except Exception:
                 # se a janela falhar por qualquer motivo, não perde o download: adiciona com os padrões
                 self.add(j["url"], DEFAULT_FOLDER, self.settings["conns"], j["headers"],
