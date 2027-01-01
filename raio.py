@@ -458,13 +458,18 @@ def probe(url, headers=None, timeout=20, use_cache=True):
         if hit and time.time() - hit[0] < PROBE_CACHE_TTL:
             return hit[1]
     host = urllib.parse.urlparse(url).hostname or "?"
+    range_failed = False
     try:
         r = http_open(req(url, {**(headers or {}), "Range": "bytes=0-0"}), timeout)
     except urllib.error.HTTPError as ex:
         log(f"probe com Range falhou em {host}: {http_error_info(ex)}")
-        if ex.code not in (400, 403, 405, 416, 501):
+        if ex.code not in (400, 403, 405, 410, 416, 501):
             raise
-        # alguns servidores recusam Range no primeiro pedido: tenta um GET simples (só lê os cabeçalhos e fecha)
+        # Alguns servidores recusam Range no primeiro pedido. O 1fichier, por exemplo, responde HTTP 410
+        # "Expired/invalid token" ao pedido com Range de um link de visitante.
+        # Tenta um GET simples (só lê os cabeçalhos e fecha); se funcionar, o download vai numa conexão só,
+        # sem Range, porque foi o Range que o servidor recusou.
+        range_failed = True
         try:
             r = http_open(req(url, headers), timeout)
         except urllib.error.HTTPError as ex2:
@@ -481,7 +486,8 @@ def probe(url, headers=None, timeout=20, use_cache=True):
                 pass
         elif cl:
             size = int(cl)
-            resumable = "bytes" in (r.headers.get("Accept-Ranges") or "").lower() and r.status == 200 and not cr
+            resumable = (not range_failed and "bytes" in (r.headers.get("Accept-Ranges") or "").lower()
+                         and r.status == 200 and not cr)
         if len(PROBE_CTYPE) > 200:
             PROBE_CTYPE.clear()
         PROBE_CTYPE[url] = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
@@ -7080,7 +7086,7 @@ def forget_firefox_install(appdata):
 
 # ===================== Ajuda > Sobre =====================
 APP_NAME = "Raio Gerenciador de Downloads"
-APP_VERSION = "1.4"                 # só mude aqui: o GitHub Actions copia para o instalador e o version_info.txt
+APP_VERSION = "1.4.1"                 # só mude aqui: o GitHub Actions copia para o instalador e o version_info.txt
 APP_AUTHOR = "Willian Soares"       # aparece em Ajuda > Sobre; deixe "" para não mostrar
 # Quando o site do Raio existir, preencha os dois endereços abaixo: os botões aparecem sozinhos em Ajuda > Sobre.
 APP_SITE = ""        # página do projeto (ex.: https://...)
