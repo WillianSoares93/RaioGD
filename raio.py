@@ -524,7 +524,7 @@ def load_cfg():
          "schedule": copy.deepcopy(DEFAULT_SCHEDULE),
          "clip_auto": False, "browsers": copy.deepcopy(DEFAULT_BROWSERS), "keys": dict(DEFAULT_KEYS),
          "menu": dict(DEFAULT_MENU), "menu_title": DEFAULT_MENU_TITLE,
-         "capture_exts": list(DEFAULT_CAPTURE_EXTS), "pkg_ext_added": False,
+         "capture_exts": list(DEFAULT_CAPTURE_EXTS), "pkg_ext_added": False, "capture_all": True,
          "exclude_sites": list(DEFAULT_EXCLUDE_SITES),
          "exclude_addrs": [], "set_mtime": False, "ignore_mtime": False, "temp_folder": "",
          "show_start": True, "start_queue_only": False, "show_final_later": True, "show_final_batch": True,
@@ -599,6 +599,8 @@ def load_cfg():
             if isinstance(j.get(key), list):
                 s[key] = [str(x).strip() for x in j[key] if str(x).strip()]
         s["pkg_ext_added"] = bool(j.get("pkg_ext_added"))
+        if "capture_all" in j:
+            s["capture_all"] = bool(j.get("capture_all"))
         for key, default in (("menu", DEFAULT_MENU), ("progress_ui", DEFAULT_PROGRESS_UI)):
             if isinstance(j.get(key), dict):
                 for k in default:
@@ -4237,8 +4239,10 @@ def capture_decision(s, url, filename="", ua="", mods="", manual=False):
         ext = ""
     if ext == "TORRENT" and not s.get("torrent", {}).get("enabled", True):
         return False, "torrent desligado"
-    # sem extensão, ou página dinâmica (download.php, get.aspx...): o nome real vem do servidor, então captura
-    if ext and ext not in DYNAMIC_EXTS and not any(fnmatch.fnmatchcase(ext, pat.upper()) for pat in s["capture_exts"]):
+    # sem extensão, ou página dinâmica (download.php, get.aspx...): o nome real vem do servidor, então captura.
+    # Com "capturar todos" ligado (Opções > Tipos de arquivos), a lista de tipos não filtra nada.
+    if (not s.get("capture_all") and ext and ext not in DYNAMIC_EXTS
+            and not any(fnmatch.fnmatchcase(ext, pat.upper()) for pat in s["capture_exts"])):
         return False, "tipo de arquivo"
     return True, ""
 
@@ -7092,7 +7096,7 @@ def forget_firefox_install(appdata):
 
 # ===================== Ajuda > Sobre =====================
 APP_NAME = "Raio Gerenciador de Downloads"
-APP_VERSION = "1.4.2"                 # só mude aqui: o GitHub Actions copia para o instalador e o version_info.txt
+APP_VERSION = "1.4.3"                 # só mude aqui: o GitHub Actions copia para o instalador e o version_info.txt
 APP_AUTHOR = "Willian Soares"       # aparece em Ajuda > Sobre; deixe "" para não mostrar
 # Quando o site do Raio existir, preencha os dois endereços abaixo: os botões aparecem sozinhos em Ajuda > Sobre.
 APP_SITE = ""        # página do projeto (ex.: https://...)
@@ -7481,10 +7485,14 @@ class OptionsDialog:
         s = self.app.settings
         t = ttk.Frame(nb, padding=12)
         nb.add(t, text="Tipos de arquivos")
+        self.v_capture_all = tk.BooleanVar(value=bool(s.get("capture_all", True)))
+        ttk.Checkbutton(t, text="Capturar todos os downloads do navegador, independente do tipo de arquivo",
+                        variable=self.v_capture_all, command=self._sync_capture_all).pack(anchor="w", pady=(0, 8))
         ttk.Label(t, text="Iniciar download com os seguintes tipos de arquivos:").pack(anchor="w")
         self.txt_exts = tk.Text(t, width=64, height=6, wrap="word")
         self.txt_exts.pack(fill="x", pady=(3, 0))
         self.txt_exts.insert("1.0", " ".join(s["capture_exts"]))
+        self._sync_capture_all()
         ttk.Button(t, text="Padrão", width=10,
                    command=lambda: self.set_text(self.txt_exts, DEFAULT_CAPTURE_EXTS)).pack(anchor="e", pady=4)
 
@@ -7502,9 +7510,15 @@ class OptionsDialog:
         ttk.Button(t, text="Editar lista ...", width=18, command=self.edit_addrs).pack(anchor="w")
         ttk.Label(t, foreground="#555555", justify="left",
                   text="Estes filtros valem para os downloads capturados pelo navegador.\n"
+                       "Com \"capturar todos\" ligado, a lista de tipos acima é ignorada; os sites e\n"
+                       "endereços excluídos continuam valendo.\n"
                        "\"Baixar com o Raio\" (menu de contexto) e a tecla de forçar sempre baixam.\n"
                        "Links sem extensão ou de página dinâmica (ex.: download.php) são capturados."
                   ).pack(anchor="w", pady=(14, 0))
+
+    def _sync_capture_all(self):
+        # com "capturar todos" ligado, a lista de tipos fica desligada (ela volta a valer se desmarcar)
+        self.txt_exts.config(state="disabled" if self.v_capture_all.get() else "normal")
 
     @staticmethod
     def set_text(widget, words):
@@ -7999,6 +8013,7 @@ class OptionsDialog:
         s["menu"], s["menu_title"] = dict(self.menu), self.menu_title
 
         # tipos de arquivos
+        s["capture_all"] = bool(self.v_capture_all.get())
         s["capture_exts"] = self.words(self.txt_exts, upper=True)
         s["exclude_sites"] = self.words(self.txt_sites)
         s["exclude_addrs"] = list(self.excl_addrs)
