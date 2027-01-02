@@ -450,44 +450,56 @@
       if (url) lastPlaylist = { url, t: Date.now() };
     }, true);
     const inject = () => {
-      if (!lastPlaylist.url || Date.now() - lastPlaylist.t > 3000) return;
-      const popup = document.querySelector(
+      // pode haver popup escondido reaproveitado no DOM: só interessa o que está visível na tela
+      const popup = [...document.querySelectorAll(
         "yt-sheet-view-model yt-list-view-model[role='menu']," +
-        "ytd-menu-popup-renderer tp-yt-paper-listbox, tp-yt-iron-dropdown [role='menu']");
-      if (!popup || popup.querySelector("[data-raio-playlist]")) return;
-      // clona um item do próprio menu para o nosso ficar igual aos outros (ícone, espaçamento, tema)
-      const model = popup.querySelector("yt-list-item-view-model, ytd-menu-service-item-renderer");
-      let item;
-      if (model) {
-        item = model.cloneNode(true);
-        const title = item.querySelector(".ytListItemViewModelTitle, yt-formatted-string, [role='text']");
-        if (title) title.textContent = "Baixar playlist";
-        const iconBox = item.querySelector(".ytListItemViewModelImageContainer");
-        if (iconBox) {
-          iconBox.innerHTML = "";
-          const bolt = document.createElement("span");
-          bolt.textContent = "⚡";
-          bolt.style.cssText = "font-size:18px;line-height:1;display:flex;align-items:center;justify-content:center;width:24px;height:24px;";
-          iconBox.append(bolt);
-        }
-      } else {
-        item = document.createElement("div");
-        item.textContent = "⚡ Baixar playlist";
-        item.style.cssText = "display:flex;align-items:center;min-height:36px;padding:0 16px;cursor:pointer;" +
-          "font-family:Roboto,Arial,sans-serif;font-size:14px;color:var(--yt-spec-text-primary,#0f0f0f);";
-      }
+        "ytd-menu-popup-renderer tp-yt-paper-listbox, tp-yt-iron-dropdown [role='menu']")]
+        .find((el) => el.getBoundingClientRect().height > 0);
+      if (!popup) return false;
+      // o YouTube reaproveita o popup entre páginas (SPA): um item nosso velho/esvaziado não pode bloquear o novo
+      const oldItem = popup.querySelector("[data-raio-playlist]");
+      if (oldItem && /baixar playlist/i.test(oldItem.textContent || "")) return false;
+      if (oldItem) oldItem.remove();
+      // cartão na página inicial: a playlist veio do clique no cartão.
+      // painel da playlist aberta (watch): o popup diz "Salvar playlist" e a lista está no endereço.
+      let url = (lastPlaylist.url && Date.now() - lastPlaylist.t <= 3000) ? lastPlaylist.url : "";
+      if (!url && /salvar playlist/i.test(popup.textContent || "") &&
+          new URLSearchParams(location.search).get("list")) url = location.href;
+      if (!url) return false;
+      // item próprio, simples: clonar o item do YouTube quebra o layout do popup (espaço em branco, barra de rolagem)
+      const item = document.createElement("div");
+      item.innerHTML = '<span style="font-size:16px;line-height:1;margin-right:12px;">⚡</span><span>Baixar playlist</span>';
+      item.style.cssText = "display:flex;align-items:center;min-height:36px;padding:0 16px;cursor:pointer;box-sizing:border-box;" +
+        "font-family:Roboto,Arial,sans-serif;font-size:14px;color:var(--yt-spec-text-primary,#0f0f0f);white-space:nowrap;";
+      item.addEventListener("mouseenter", () => { item.style.background = "var(--yt-spec-badge-chip-background,rgba(0,0,0,.05))"; });
+      item.addEventListener("mouseleave", () => { item.style.background = ""; });
       item.dataset.raioPlaylist = "1";
       item.addEventListener("click", async (e) => {
         if (!e.isTrusted) return;
         e.stopPropagation();
         e.preventDefault();
-        const url = lastPlaylist.url;
+        const target = url;
+        const sent = send({ type: "download-direct", url: target, referrer: location.href, playlist: true });
         document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-        await send({ type: "download-direct", url, referrer: location.href, playlist: true });
+        await sent;
       }, true);
       popup.append(item);
+      return true;
     };
-    new MutationObserver(inject).observe(document.documentElement, { childList: true, subtree: true });
+    // sem freio, inserir o item dispara o observador de novo e o YouTube redesenhando o popup vira um laço que trava a aba
+    let injectTimer = 0, lastInject = 0;
+    const observer = new MutationObserver(() => {
+      if (injectTimer) return;
+      injectTimer = setTimeout(() => {
+        injectTimer = 0;
+        if (Date.now() - lastInject < 800) return;
+        observer.disconnect();
+        try { if (inject()) lastInject = Date.now(); } finally {
+          observer.observe(document.documentElement, { childList: true, subtree: true });
+        }
+      }, 60);
+    });
+    observer.observe(document.documentElement, { childList: true, subtree: true });
   }
 
   // gancho de teste (não existe no navegador)
